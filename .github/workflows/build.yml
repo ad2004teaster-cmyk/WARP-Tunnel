@@ -95,20 +95,79 @@ jobs:
             "$($_.Hash.ToLower())  $($_.Path.Substring((Get-Location).Path.Length + 1))"
           } | Set-Content dist/SHA256SUMS.txt
 
-          Compress-Archive -Path dist/* -DestinationPath WARP-Tunnel-windows-x86_64.zip -Force
-          if (-not (Test-Path WARP-Tunnel-windows-x86_64.zip)) { throw "Release archive was not created" }
-          if ((Get-Item WARP-Tunnel-windows-x86_64.zip).Length -lt 1000000) { throw "Release archive is unexpectedly small" }
+          if (-not (Test-Path dist/WARP-Tunnel.exe)) { throw "Main application executable is missing" }
+          if (-not (Test-Path dist/aether.exe)) { throw "Aether engine is missing" }
+          if (-not (Test-Path dist/tun2socks.exe)) { throw "tun2socks engine is missing" }
+          if (-not (Test-Path dist/wintun.dll)) { throw "Wintun runtime is missing" }
 
-      - name: Upload build artifact
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install innosetup --no-progress -y
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found at $iscc" }
+
+          @'
+          #define MyAppName "WARP-Tunnel"
+          #define MyAppVersion "0.2.0"
+          #define MyAppPublisher "WARP-Tunnel"
+          [Setup]
+          AppId={{A3E1C28D-9B65-4A4E-A7B1-7F1A0D3C6E92}
+          AppName={#MyAppName}
+          AppVersion={#MyAppVersion}
+          AppPublisher={#MyAppPublisher}
+          DefaultDirName={localappdata}\Programs\WARP-Tunnel
+          DefaultGroupName=WARP-Tunnel
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=lowest
+          ArchitecturesAllowed=x64
+          ArchitecturesInstallIn64BitMode=x64
+          OutputDir=.
+          OutputBaseFilename=WARP-Tunnel-Setup
+          Compression=lzma2/ultra64
+          SolidCompression=yes
+          WizardStyle=modern
+          UninstallDisplayIcon={app}\WARP-Tunnel.exe
+          [Languages]
+          Name: "english"; MessagesFile: "compiler:Default.isl"
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+          [Files]
+          Source: "dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+          [Icons]
+          Name: "{autoprograms}\WARP-Tunnel"; Filename: "{app}\WARP-Tunnel.exe"
+          Name: "{autodesktop}\WARP-Tunnel"; Filename: "{app}\WARP-Tunnel.exe"; Tasks: desktopicon
+          [Run]
+          Filename: "{app}\WARP-Tunnel.exe"; Description: "Launch WARP-Tunnel"; Flags: postinstall nowait skipifsilent
+          '@ | Set-Content -Encoding UTF8 setup.iss
+
+          & $iscc setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path WARP-Tunnel-Setup.exe)) { throw "Installer EXE was not produced" }
+          if ((Get-Item WARP-Tunnel-Setup.exe).Length -lt 5000000) { throw "Installer EXE is unexpectedly small" }
+
+      - name: Verify installer package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sig = Get-AuthenticodeSignature WARP-Tunnel-Setup.exe
+          Write-Host "Installer size: $((Get-Item WARP-Tunnel-Setup.exe).Length) bytes"
+          Get-FileHash WARP-Tunnel-Setup.exe -Algorithm SHA256
+
+      - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WARP-Tunnel-windows-x86_64
-          path: WARP-Tunnel-windows-x86_64.zip
+          name: WARP-Tunnel-Setup-EXE
+          path: WARP-Tunnel-Setup.exe
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Publish direct EXE download
         uses: softprops/action-gh-release@v2
         with:
-          files: WARP-Tunnel-windows-x86_64.zip
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('nightly-{0}', github.run_number) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('WARP-Tunnel build {0}', github.run_number) }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          make_latest: false
+          files: WARP-Tunnel-Setup.exe
