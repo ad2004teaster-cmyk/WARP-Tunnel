@@ -62,6 +62,7 @@ struct App {
     probe_pending: bool,
     proxy_ready: bool,
     next_probe_at: Option<Instant>,
+    probe_generation: u64,
     engine_marker: PathBuf,
     proxy_backup: PathBuf,
     tun_marker: PathBuf,
@@ -106,7 +107,7 @@ impl App {
 
         Self {
             settings, state: State::Disconnected, engine: None, tun: None,
-            tun_ready: false, active_peer: None, active_settings: None, connect_started: None, probe_pending: false, proxy_ready: false, next_probe_at: None, engine_marker, proxy_backup, tun_marker, config_path, tx, rx,
+            tun_ready: false, active_peer: None, active_settings: None, connect_started: None, probe_pending: false, proxy_ready: false, next_probe_at: None, probe_generation: 0, engine_marker, proxy_backup, tun_marker, config_path, tx, rx,
             logs: vec![
                 "WARP-Tunnel — Cloudflare WARP / MASQUE client".into(),
                 "Engine: Aether · Transport: MASQUE over HTTP/2".into(),
@@ -227,6 +228,7 @@ impl App {
                     self.connect_started = Some(Instant::now());
                     self.probe_pending = false;
                     self.proxy_ready = false;
+                    self.probe_generation = self.probe_generation.wrapping_add(1);
                     self.next_probe_at = Some(Instant::now());
                     self.engine = Some(child);
                 }
@@ -267,6 +269,7 @@ impl App {
         self.probe_pending = false;
         self.proxy_ready = false;
         self.next_probe_at = None;
+        self.probe_generation = self.probe_generation.wrapping_add(1);
         let _ = fs::remove_file(&self.engine_marker);
         self.state = State::Disconnected;
         self.log("Disconnected.");
@@ -274,15 +277,19 @@ impl App {
 
     fn poll(&mut self) {
         while let Ok(line) = self.rx.try_recv() {
-            if line == "[PROBE] READY" {
-                self.proxy_ready = true;
-                self.probe_pending = false;
-                self.log("[CHECK] A real CONNECT/SOCKS5 request through Aether succeeded.");
-                continue;
-            }
-            if line == "[PROBE] WAIT" {
-                self.probe_pending = false;
-                self.next_probe_at = Some(Instant::now() + Duration::from_secs(1));
+            if let Some(payload) = line.strip_prefix("[PROBE:").and_then(|s| s.strip_suffix(']')) {
+                if let Some((generation, result)) = payload.split_once(':') {
+                    if generation.parse::<u64>().ok() == Some(self.probe_generation) {
+                        if result == "READY" {
+                            self.proxy_ready = true;
+                            self.probe_pending = false;
+                            self.log("[CHECK] A real CONNECT/SOCKS5 request through Aether succeeded.");
+                        } else {
+                            self.probe_pending = false;
+                            self.next_probe_at = Some(Instant::now() + Duration::from_secs(1));
+                        }
+                    }
+                }
                 continue;
             }
             let active_protocol = self.active_settings.as_ref()
@@ -381,10 +388,12 @@ impl App {
                 };
                 let is_http = active.route_mode == "system-proxy";
                 let tx = self.tx.clone();
+                let generation = self.probe_generation;
                 self.probe_pending = true;
                 thread::spawn(move || {
                     let ready = if is_http { probe_http_proxy(&endpoint) } else { probe_socks5(&endpoint) };
-                    let _ = tx.send(if ready { "[PROBE] READY".into() } else { "[PROBE] WAIT".into() });
+                    let result = if ready { "READY" } else { "WAIT" };
+                    let _ = tx.send(format!("[PROBE:{generation}:{result}]"));
                 });
             }
         }
