@@ -1,0 +1,12 @@
+[package]
+name = "warp-tunnel"
+version = "0.1.0"
+edition = "2021"
+description = "Windows desktop frontend for the Aether tunnel engine"
+license = "AGPL-3.0-only"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+dirs = "6"
