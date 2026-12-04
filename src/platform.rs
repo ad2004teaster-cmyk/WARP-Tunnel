@@ -203,7 +203,7 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
     let proxy_uri = format!("socks5://{socks_address}");
     let mut child = Command::new(executable)
         .args([
-            "--device", "tun://wintun",
+            "--device", "wintun",
             "--proxy", proxy_uri.as_str(),
             "--interface", physical.interface_name.as_str(),
             "--loglevel", "warn",
@@ -242,10 +242,10 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
             add_managed_route(&mut journal, marker, peer, "255.255.255.255", &physical.gateway.to_string(), physical.if_index)?;
         }
 
-        // Two /1 routes cover IPv4 more specifically than the physical /0 route.
-        // LAN routes and the Cloudflare peer exceptions above remain more specific.
-        add_managed_route(&mut journal, marker, "0.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
-        add_managed_route(&mut journal, marker, "128.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
+        // The official Windows tun2socks setup uses the Wintun address as the
+        // next hop for the default IPv4 route. Specific LAN and Cloudflare
+        // peer routes above remain on the physical interface.
+        add_managed_route(&mut journal, marker, "0.0.0.0", "0.0.0.0", TUN_GATEWAY, tun_index)?;
 
         run_checked("netsh", &[
             "interface", "ipv4", "set", "dnsservers",
