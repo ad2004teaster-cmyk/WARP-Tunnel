@@ -58,6 +58,7 @@ struct App {
     active_peer: Option<String>,
     active_settings: Option<Settings>,
     connect_started: Option<Instant>,
+    engine_marker: PathBuf,
     proxy_backup: PathBuf,
     tun_marker: PathBuf,
     config_path: PathBuf,
@@ -76,11 +77,17 @@ impl App {
         let config_path = root.join("settings.toml");
         let settings = fs::read_to_string(&config_path).ok()
             .and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+        let engine_marker = root.join("engine-active.marker");
         let proxy_backup = root.join("proxy-backup.json");
         let tun_marker = root.join("tun-active.marker");
 
         #[cfg(windows)]
         {
+            if engine_marker.exists() {
+                if let Err(e) = platform::recover_engine_process(&engine_marker) {
+                    eprintln!("Startup engine recovery warning: {e}");
+                }
+            }
             if proxy_backup.exists() {
                 if let Err(e) = platform::restore_proxy(&proxy_backup) {
                     eprintln!("Startup proxy recovery warning: {e}");
@@ -95,7 +102,7 @@ impl App {
 
         Self {
             settings, state: State::Disconnected, engine: None, tun: None,
-            tun_ready: false, active_peer: None, active_settings: None, connect_started: None, proxy_backup, tun_marker, config_path, tx, rx,
+            tun_ready: false, active_peer: None, active_settings: None, connect_started: None, engine_marker, proxy_backup, tun_marker, config_path, tx, rx,
             logs: vec![
                 "WARP-Tunnel — Cloudflare WARP / MASQUE client".into(),
                 "Engine: Aether · Transport: MASQUE over HTTP/2".into(),
@@ -185,6 +192,12 @@ impl App {
             }
             match cmd.spawn() {
                 Ok(mut child) => {
+                    if let Err(e) = platform::write_engine_marker(child.id(), &engine, &self.engine_marker) {
+                        platform::kill_process_tree(&mut child);
+                        self.active_settings = None;
+                        self.error = Some(e);
+                        return;
+                    }
                     if let Some(out) = child.stdout.take() {
                         let tx = self.tx.clone();
                         thread::spawn(move || forward(out, tx, "CORE"));
@@ -234,6 +247,7 @@ impl App {
         }
         self.tun_ready = false;
         self.connect_started = None;
+        let _ = fs::remove_file(&self.engine_marker);
         self.state = State::Disconnected;
         self.log("Disconnected.");
     }
