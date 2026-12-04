@@ -124,8 +124,16 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path) -> Resul
             &format!("name={TUN_NAME}"), "static", TUN_ADDRESS, TUN_MASK, TUN_GATEWAY,
         ])?;
         run_checked("netsh", &[
-            "interface", "ipv4", "set", "interface", TUN_NAME, "metric=1", "mtu=1360,
+            "interface", "ipv4", "set", "interface", TUN_NAME, "metric=1", "mtu=1360",
         ])?;
+
+        let journal = TunMarker {
+            physical_gateway: physical.gateway.to_string(),
+            physical_if_index: physical.if_index,
+            tun_if_index: tun_index,
+        };
+        fs::write(marker, serde_json::to_vec(&journal).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("Could not write TUN recovery journal: {e}"))?;
 
         // Keep Cloudflare's known Anycast ranges on the physical interface so
         // the outer MASQUE connection cannot be routed back into its own tunnel.
@@ -141,13 +149,12 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path) -> Resul
             "interface", "ipv4", "set", "dnsservers",
             &format!("name={TUN_NAME}"), "static", "1.1.1.1", "primary", "validate=no",
         ])?;
-        fs::write(marker, b"managed-tun-v1").map_err(|e| format!("Could not write TUN recovery marker: {e}"))?;
         refresh_dns();
         Ok(())
     })();
 
     if let Err(error) = result {
-        let _ = cleanup_routes();
+        let _ = cleanup_routes(marker);
         kill_process_tree(&mut child);
         return Err(format!("True TUN setup failed and rollback was attempted: {error}"));
     }
@@ -155,38 +162,56 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path) -> Resul
 }
 
 pub fn stop_tun(child: &mut Option<Child>, marker: &Path) -> Result<(), String> {
-    let cleanup = cleanup_routes();
+    let cleanup = cleanup_routes(marker);
     if let Some(mut process) = child.take() { kill_process_tree(&mut process); }
-    let _ = fs::remove_file(marker);
+    if cleanup.is_ok() { let _ = fs::remove_file(marker); }
     refresh_dns();
     cleanup
 }
 
-pub fn recover_tun_routes() -> Result<(), String> {
+#[derive(Debug, Serialize, Deserialize)]
+struct TunMarker {
+    physical_gateway: String,
+    physical_if_index: u32,
+    tun_if_index: u32,
+}
+
+pub fn recover_tun_routes(marker: &Path) -> Result<(), String> {
+    if !marker.exists() { return Ok(()); }
     if !is_admin() {
         return Err("A previous TUN session left a recovery marker. Run once as Administrator to restore routes.".into());
     }
-    cleanup_routes()
+    cleanup_routes(marker)?;
+    let _ = fs::remove_file(marker);
+    Ok(())
 }
 
-fn cleanup_routes() -> Result<(), String> {
+fn cleanup_routes(marker: &Path) -> Result<(), String> {
+    if !marker.exists() { return Ok(()); }
+    let data = fs::read(marker).map_err(|e| format!("Cannot read TUN recovery journal: {e}"))?;
+    let journal: TunMarker = serde_json::from_slice(&data)
+        .map_err(|e| format!("TUN recovery journal is invalid: {e}"))?;
     let mut errors = Vec::new();
-    for (network, mask) in [
-        ("0.0.0.0", "128.0.0.0"),
-        ("128.0.0.0", "128.0.0.0"),
-        ("162.159.192.0", "255.255.192.0"),
-        ("188.114.96.0", "255.255.240.0"),
+
+    for (network, mask, gateway) in [
+        ("0.0.0.0", "128.0.0.0", TUN_GATEWAY.to_string()),
+        ("128.0.0.0", "128.0.0.0", TUN_GATEWAY.to_string()),
+        ("162.159.192.0", "255.255.192.0", journal.physical_gateway.clone()),
+        ("188.114.96.0", "255.255.240.0", journal.physical_gateway.clone()),
     ] {
-        let output = Command::new("route").args(["delete", network, "mask", mask])
-            .stdout(Stdio::null()).stderr(Stdio::null()).status();
-        if let Ok(status) = output {
-            if !status.success() { /* Route may already be absent. */ }
-        } else if let Err(e) = output { errors.push(e.to_string()); }
+        match Command::new("route")
+            .args(["delete", network, "mask", mask, &gateway])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status() {
+            Ok(_) => {},
+            Err(e) => errors.push(e.to_string()),
+        }
     }
+
     let _ = Command::new("netsh").args([
         "interface", "ipv4", "set", "dnsservers",
         &format!("name={TUN_NAME}"), "dhcp",
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = (journal.physical_if_index, journal.tun_if_index);
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
