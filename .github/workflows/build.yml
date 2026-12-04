@@ -35,14 +35,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist, third_party | Out-Null
 
           Write-Host "Downloading Aether core..."
-          Invoke-WebRequest "https://github.com/CluvexStudio/Aether/releases/latest/download/aether-windows-x86_64.zip" -OutFile aether.zip
+          Invoke-WebRequest "https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-windows-x86_64.zip" -OutFile aether.zip
           Expand-Archive aether.zip aether-extract -Force
           $aether = Get-ChildItem aether-extract -Filter aether.exe -Recurse | Select-Object -First 1
           if (-not $aether) { throw "Aether archive did not contain aether.exe" }
           Copy-Item $aether.FullName dist/aether.exe
 
           Write-Host "Downloading tun2socks..."
-          Invoke-WebRequest "https://github.com/xjasonlyu/tun2socks/releases/latest/download/tun2socks-windows-amd64.zip" -OutFile tun2socks.zip
+          Invoke-WebRequest "https://github.com/xjasonlyu/tun2socks/releases/download/v2.7.0/tun2socks-windows-amd64.zip" -OutFile tun2socks.zip
           Expand-Archive tun2socks.zip tun2socks-extract -Force
           $tun = Get-ChildItem tun2socks-extract -Recurse -File | Where-Object { $_.Name -in @("tun2socks-windows-amd64.exe", "tun2socks.exe") } | Select-Object -First 1
           if (-not $tun) { throw "tun2socks archive did not contain the Windows amd64 executable" }
@@ -50,6 +50,10 @@ jobs:
 
           Write-Host "Downloading Wintun runtime..."
           Invoke-WebRequest "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
+          $wintunHash = (Get-FileHash wintun.zip -Algorithm SHA256).Hash.ToLower()
+          if ($wintunHash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
+            throw "Wintun archive SHA-256 mismatch"
+          }
           Expand-Archive wintun.zip wintun-extract -Force
           $wintun = Get-ChildItem wintun-extract -Filter wintun.dll -Recurse | Where-Object { $_.FullName -match "amd64" } | Select-Object -First 1
           if (-not $wintun) { throw "Wintun x64 DLL not found" }
@@ -60,8 +64,8 @@ jobs:
           Copy-Item THIRD-PARTY-NOTICES.md dist/THIRD-PARTY-NOTICES.md
           New-Item -ItemType Directory -Force -Path dist/licenses | Out-Null
           Invoke-WebRequest "https://raw.githubusercontent.com/CluvexStudio/Aether/main/LICENSE" -OutFile dist/licenses/AETHER-LICENSE
-          Invoke-WebRequest "https://raw.githubusercontent.com/WireGuard/wintun/master/LICENSE" -OutFile dist/licenses/WINTUN-LICENSE
-          Invoke-WebRequest "https://raw.githubusercontent.com/xjasonlyu/tun2socks/master/LICENSE" -OutFile dist/licenses/TUN2SOCKS-LICENSE
+          Invoke-WebRequest "https://git.zx2c4.com/wintun/plain/prebuilt-binaries-license.txt" -OutFile dist/licenses/WINTUN-PREBUILT-BINARIES-LICENSE
+          Invoke-WebRequest "https://raw.githubusercontent.com/xjasonlyu/tun2socks/main/LICENSE" -OutFile dist/licenses/TUN2SOCKS-LICENSE
 
           Get-ChildItem dist -Recurse -File | Get-FileHash -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash.ToLower())  $($_.Path.Substring((Get-Location).Path.Length + 1))"
