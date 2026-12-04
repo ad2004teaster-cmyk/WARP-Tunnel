@@ -1,67 +1,104 @@
 # WARP-Tunnel
 
-A Windows 11 desktop frontend for the Aether tunnel engine.
+A Windows 10/11 x64 desktop client for Cloudflare WARP using the **Aether** tunnel engine. The project is written in Rust and provides two Windows routing modes inspired by the architecture of [ShiTmoZ/A](https://github.com/ShiTmoZ/A), without copying that project's source code or UI assets.
 
-WARP-Tunnel does not reimplement VPN protocols. It supervises the official Aether executable, passes documented command-line options, stores local UI preferences, and displays engine output.
+## Architecture
 
-## Features
+```text
+                         Cloudflare WARP / MASQUE
+                                  ▲
+                                  │ encrypted tunnel
+                           Aether tunnel core
+                                  ▲
+                    local SOCKS5  │  HTTP CONNECT
+                  127.0.0.1:1819  │  127.0.0.1:1820
+                         ▲        │        ▲
+                         │        │        │
+        ┌────────────────┴───┐    │   ┌────┴─────────────┐
+        │ True TUN           │    │   │ Windows Proxy    │
+        │ Wintun + tun2socks │    │   │ WinINET settings │
+        └────────────────┬───┘    │   └──────────────────┘
+                         ▲        │
+                  Windows IPv4    │
+                    traffic       │
+                                  │
+                         Browser / WinINET apps
+```
 
-- Native Rust desktop interface using egui/eframe.
-- Start and stop the Aether process.
-- Choose MASQUE, WireGuard, WireGuard-over-MASQUE (gool), or MASQUE-in-MASQUE (mim).
-- Configure scan mode, IP version, obfuscation, HTTP/2, and quick reconnect.
-- Configure a loopback-only SOCKS5 endpoint and copy its proxy URI.
-- Live stdout/stderr log display.
-- Persist UI settings in the user's application config directory.
-- Windows CI build workflow.
+- **Aether** owns the WARP identity, MASQUE/HTTP2/HTTP3 and WireGuard transports, endpoint discovery, tunnel validation and local proxy servers.
+- **True TUN** uses the official Wintun runtime and tun2socks to forward Windows IPv4 packets into Aether's local SOCKS5 proxy.
+- **System Proxy** points Windows Internet Settings at Aether's local HTTP proxy.
+- The app checks the local proxy listener before enabling either route mode.
+- Windows proxy settings are backed up and restored. TUN route changes are journaled so the app can attempt route recovery after an interrupted session.
 
-## Requirements
+## Features in this build
 
-- Windows 10/11 x86_64.
-- Aether official Windows x86_64 release (aether.exe).
-- Rust stable only if building from source.
+- Rust native desktop UI (egui).
+- MASQUE over HTTP/2 (TCP 443) and HTTP/3 (QUIC), plus WireGuard, gool and MASQUE-in-MASQUE modes supported by the Aether core.
+- Aether endpoint scan, IP family and obfuscation profile settings.
+- Optional HTTP/2 ClientHello fragmentation.
+- True TUN using Wintun + tun2socks.
+- Windows Internet Settings proxy mode.
+- Live Aether stdout/stderr diagnostics.
+- Local settings persistence.
+- Startup recovery for a saved Windows proxy backup and TUN route journal.
+- Windows x64 release workflow that stages the upstream engine binaries and their license notices.
 
-## Install Aether
+## Important network behaviour and limitations
 
-Run PowerShell from the repository folder:
+1. **True TUN currently routes IPv4 only.** IPv6 is not captured by this build. Select IPv4 while using True TUN. If your Windows network has working IPv6, IPv6 traffic may continue outside this tunnel; this build does not claim a zero-leak or IPv6 kill-switch guarantee.
+2. TUN mode requires an elevated Administrator session because it configures a virtual adapter and Windows routes. System Proxy mode normally does not require elevation.
+3. TUN mode adds physical-interface routes for the known Cloudflare Anycast ranges and the selected IPv4 peer when Aether reports it. This avoids routing the outer tunnel back into itself. If Aether uses a gateway outside those ranges and its peer is not detected in logs, validate routing on that network before relying on TUN.
+4. The System Proxy option affects applications that honour Windows/WinINET proxy settings. Some apps, games, services and command-line tools ignore them.
+5. The UI probes the local proxy socket. Aether performs its own tunnel data-plane validation before exposing its proxy, but this UI does not yet run a separate external IP/DNS leak test.
+6. If Windows shuts down unexpectedly during a TUN session, reopen WARP-Tunnel as Administrator once so it can process the saved route recovery journal. Keep the bundled binaries together in the same folder.
 
-    Set-ExecutionPolicy -Scope Process Bypass
-    .\scripts\install-aether.ps1
+## Download
 
-The script downloads the official Aether Windows archive and extracts it under:
+Open **Actions → latest successful Windows build → Artifacts → WARP-Tunnel-windows-x86_64**. The ZIP contains:
 
-    %LOCALAPPDATA%\Programs\WARP-Tunnel\engine
+- `WARP-Tunnel.exe`
+- `aether.exe`
+- `tun2socks.exe`
+- `wintun.dll`
+- README, third-party notices, license texts and SHA-256 hashes
 
-Copy the full path to aether.exe into the Aether executable field in WARP-Tunnel.
+Extract the ZIP to a permanent folder. Do not move the EXE away from the three engine/runtime files.
 
-## Build
+## Run
 
-    cargo build --release
+1. Extract the ZIP.
+2. Run `WARP-Tunnel.exe`.
+3. For all-IPv4 routing, choose **True TUN · Wintun** and run as Administrator.
+4. For browser/system proxy routing, choose **Windows System Proxy**.
+5. Leave the default MASQUE + HTTP/2 settings initially and press Connect.
+6. Press Disconnect before closing the app or switching routing modes.
 
-The executable is at target\release\warp-tunnel.exe.
+## Build from source
 
-## How it works
+Requirements: Rust stable, Visual Studio Build Tools with the MSVC C++ workload, and Windows 10/11 x64.
 
-WARP-Tunnel starts Aether as a child process. It passes explicit CLI arguments so Aether does not need interactive setup prompts. The Aether identity/configuration file is stored in the WARP-Tunnel application config directory as aether.toml; UI preferences are stored alongside it as settings.toml.
+```powershell
+cargo build --release --target x86_64-pc-windows-msvc
+```
 
-The default local proxy is 127.0.0.1:1819. Configure a browser or another application to use socks5h://127.0.0.1:1819. The app deliberately does not change Windows global proxy settings. The SOCKS5 listener has no authentication and must remain bound to loopback; do not expose it to your LAN or the public internet.
+The executable is written to:
 
-## First implementation limitations
+```text
+target\x86_64-pc-windows-msvc\release\warp-tunnel.exe
+```
 
-- This is a process-supervisor GUI, not a Windows kernel VPN adapter. Aether exposes SOCKS5; applications must use that proxy unless a separate TUN-to-SOCKS layer is added.
-- The UI reports child-process state and shows engine logs. It does not yet verify end-to-end connectivity by making a request through the proxy.
-- Disconnect terminates the Aether process. Process-tree termination must be added if the engine later spawns detached helpers.
-- The installer downloads the latest upstream Aether archive. Review the upstream release and checksum before distributing a bundled installer.
-- This implementation has not yet been validated on a real Windows machine.
+The release workflow downloads and stages the official runtime binaries. Building the GUI locally does not download those binaries automatically.
 
-## Aether license
+## Upstream projects and licenses
 
-Aether is distributed under AGPL-3.0-only. If you redistribute Aether, modify it, or combine it into a distributed product, review and comply with upstream license obligations. This repository's code is marked AGPL-3.0-only too. Keep the upstream license and corresponding source available when redistributing the engine.
+- [Aether](https://github.com/CluvexStudio/Aether) — AGPL-3.0-only tunnel core. This app uses the official executable; it does not reimplement WARP or MASQUE.
+- [tun2socks](https://github.com/xjasonlyu/tun2socks) — upstream TUN-to-SOCKS bridge. Its license is included in the release ZIP.
+- [Wintun](https://www.wintun.net/) — WireGuard project's virtual network adapter runtime. Its license is included in the release ZIP.
+- [Reference architecture: ShiTmoZ/A](https://github.com/ShiTmoZ/A) — used to understand the dual-routing concept; no source files or proprietary artwork are copied.
 
-- Aether source: https://github.com/CluvexStudio/Aether
-- Aether license: https://github.com/CluvexStudio/Aether/blob/main/LICENSE
-- Aether releases: https://github.com/CluvexStudio/Aether/releases
+WARP-Tunnel is marked AGPL-3.0-only. Review all bundled third-party licenses before redistributing the application. The corresponding source and license obligations of Aether and tun2socks continue to apply to bundled distributions.
 
-## Status
+## Project status
 
-Early functional foundation. Build and test on Windows before using it as a daily network tool.
+Early integrated implementation. The Windows build pipeline must pass, and True TUN must be tested on a disposable Windows machine with a recovery path before this should be treated as a daily-driver VPN.
