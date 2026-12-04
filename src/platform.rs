@@ -155,6 +155,8 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
             physical_if_index: physical.if_index,
             tun_if_index: tun_index,
             peer_ip: clean_peer.clone(),
+            tun_pid: child.id(),
+            tun_executable: executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf()).to_string_lossy().to_string(),
         };
         fs::write(marker, serde_json::to_vec(&journal).map_err(|e| e.to_string())?)
             .map_err(|e| format!("Could not write TUN recovery journal: {e}"))?;
@@ -202,6 +204,8 @@ struct TunMarker {
     physical_if_index: u32,
     tun_if_index: u32,
     peer_ip: Option<String>,
+    tun_pid: u32,
+    tun_executable: String,
 }
 
 pub fn recover_tun_routes(marker: &Path) -> Result<(), String> {
@@ -209,7 +213,11 @@ pub fn recover_tun_routes(marker: &Path) -> Result<(), String> {
     if !is_admin() {
         return Err("A previous TUN session left a recovery marker. Run once as Administrator to restore routes.".into());
     }
+    let bytes = fs::read(marker).map_err(|e| format!("Cannot read TUN recovery journal: {e}"))?;
+    let journal: TunMarker = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("TUN recovery journal is invalid: {e}"))?;
     cleanup_routes(marker)?;
+    stop_orphan_tun(&journal);
     let _ = fs::remove_file(marker);
     Ok(())
 }
@@ -254,6 +262,15 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
     }
     let _ = (journal.physical_if_index, journal.tun_if_index);
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+fn stop_orphan_tun(journal: &TunMarker) {
+    let escaped = journal.tun_executable.replace("'", "''");
+    let script = format!(
+        "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {}' -ErrorAction SilentlyContinue; if ($p -and $p.ExecutablePath -eq '{}') {{ Stop-Process -Id {} -Force -ErrorAction SilentlyContinue }}",
+        journal.tun_pid, escaped, journal.tun_pid
+    );
+    let _ = powershell(&script);
 }
 
 fn add_route(network: &str, mask: &str, gateway: &str, if_index: u32) -> Result<(), String> {
