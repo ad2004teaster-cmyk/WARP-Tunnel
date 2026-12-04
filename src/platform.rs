@@ -84,7 +84,11 @@ pub fn enable_proxy(http_address: &str, backup_path: &Path) -> Result<(), String
     let key = hkcu.open_subkey_with_flags(INTERNET_SETTINGS, winreg::enums::KEY_READ | winreg::enums::KEY_WRITE)
         .map_err(|e| format!("Cannot open Windows Internet Settings: {e}"))?;
 
-    if !backup_path.exists() {
+    let snapshot = if backup_path.exists() {
+        let bytes = fs::read(backup_path).map_err(|e| format!("Cannot read existing proxy backup: {e}"))?;
+        serde_json::from_slice::<ProxySnapshot>(&bytes)
+            .map_err(|e| format!("Existing proxy backup is invalid: {e}"))?
+    } else {
         let snapshot = ProxySnapshot {
             proxy_enable: key.get_value("ProxyEnable").ok(),
             proxy_server: key.get_value("ProxyServer").ok(),
@@ -95,17 +99,29 @@ pub fn enable_proxy(http_address: &str, backup_path: &Path) -> Result<(), String
         };
         let json = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
         fs::write(backup_path, json).map_err(|e| format!("Could not save proxy backup: {e}"))?;
+        snapshot
+    };
+
+    let apply_result = (|| {
+        key.set_value("ProxyServer", &snapshot_managed_value(http_address)).map_err(|e| e.to_string())?;
+        key.set_value("ProxyOverride", &"localhost;127.*;192.168.*;<local>".to_string()).map_err(|e| e.to_string())?;
+        key.set_value("ProxyEnable", &1u32).map_err(|e| e.to_string())?;
+        Ok::<(), String>(())
+    })();
+
+    if let Err(error) = apply_result {
+        let _ = restore_u32(&key, "ProxyEnable", snapshot.proxy_enable);
+        let _ = restore_string(&key, "ProxyServer", snapshot.proxy_server);
+        let _ = restore_string(&key, "ProxyOverride", snapshot.proxy_override);
+        let _ = restore_string(&key, "AutoConfigURL", snapshot.auto_config_url);
+        refresh_dns();
+        let _ = fs::remove_file(backup_path);
+        return Err(format!("Could not apply Windows proxy settings; rollback was attempted: {error}"));
     }
 
-    key.set_value("ProxyServer", &snapshot_managed_value(http_address))
-        .map_err(|e| e.to_string())?;
-    key.set_value("ProxyOverride", &"localhost;127.*;192.168.*;<local>".to_string())
-        .map_err(|e| e.to_string())?;
-    key.set_value("ProxyEnable", &1u32).map_err(|e| e.to_string())?;
     refresh_dns();
     Ok(())
 }
-
 pub fn restore_proxy(backup_path: &Path) -> Result<(), String> {
     if !backup_path.exists() { return Ok(()); }
     let bytes = fs::read(backup_path).map_err(|e| format!("Cannot read proxy backup: {e}"))?;
