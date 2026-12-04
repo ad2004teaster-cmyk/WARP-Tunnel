@@ -501,6 +501,7 @@ fn forward<R: std::io::Read>(reader: R, tx: Sender<String>, tag: &'static str) {
 impl eframe::App for App {
  fn update(&mut self, ctx:&egui::Context, _frame:&mut eframe::Frame) {
   self.poll();
+  if self.auto_connect { self.auto_connect=false; self.start(); }
   let mut v=egui::Visuals::light();
   v.panel_fill=egui::Color32::from_rgb(247,247,245); v.window_fill=egui::Color32::WHITE;
   v.extreme_bg_color=egui::Color32::from_rgb(250,250,249);
