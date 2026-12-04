@@ -43,7 +43,7 @@ jobs:
 
           Invoke-WebRequest "https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-windows-x86_64.zip" -OutFile aether.zip
           Invoke-WebRequest "https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-windows-x86_64.zip.sha256" -OutFile aether.zip.sha256
-          $expected = ((Get-Content aether.zip.sha256 -Raw).Trim() -split '\\s+')[0].ToLower()
+          $expected = ((Get-Content aether.zip.sha256 -Raw).Trim() -split '\s+')[0].ToLower()
           $actual = (Get-FileHash aether.zip -Algorithm SHA256).Hash.ToLower()
           if ($actual -ne $expected) { throw "Aether archive SHA-256 mismatch" }
           Expand-Archive aether.zip aether-extract -Force
