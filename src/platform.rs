@@ -14,7 +14,7 @@ use std::ffi::{OsStr, c_void};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-fn hidden_command(program: &str) -> Command {
+fn hidden_command<P: AsRef<OsStr>>(program: P) -> Command {
     let mut command = Command::new(program);
     command.creation_flags(CREATE_NO_WINDOW);
     command
