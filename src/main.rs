@@ -54,6 +54,7 @@ struct App {
     tun: Option<Child>,
     tun_ready: bool,
     active_peer: Option<String>,
+    active_settings: Option<Settings>,
     proxy_backup: PathBuf,
     tun_marker: PathBuf,
     config_path: PathBuf,
@@ -90,7 +91,7 @@ impl App {
 
         Self {
             settings, state: State::Disconnected, engine: None, tun: None,
-            tun_ready: false, active_peer: None, proxy_backup, tun_marker, config_path, tx, rx,
+            tun_ready: false, active_peer: None, active_settings: None, proxy_backup, tun_marker, config_path, tx, rx,
             logs: vec![
                 "WARP-Tunnel — Cloudflare WARP / MASQUE client".into(),
                 "Engine: Aether · Transport: MASQUE over HTTP/2".into(),
@@ -146,9 +147,10 @@ impl App {
                 .unwrap_or_else(|| PathBuf::from("."));
             let engine = root.join("aether.exe");
             if !engine.is_file() {
-                self.error = Some(format!("Aether core is missing: {}. Use the bundled installer or place aether.exe beside WARP-Tunnel.exe.", engine.display()));
+                self.error = Some(format!("Aether core is missing: {}. Use the bundled Windows release ZIP and keep the engine files beside WARP-Tunnel.exe.", engine.display()));
                 return;
             }
+            self.active_settings = Some(self.settings.clone());
 
             let core_protocol = if self.settings.protocol == "mim" { "masque" } else { self.settings.protocol.as_str() };
             let mut cmd = Command::new(&engine);
@@ -164,7 +166,7 @@ impl App {
                 .arg("--http-proxy").arg(self.settings.http_address.as_str())
                 .stdout(Stdio::piped()).stderr(Stdio::piped());
 
-            if self.settings.fragment && self.settings.protocol == "masque" && self.settings.transport == "h2" {
+            if self.settings.fragment && self.settings.protocol != "wg" && self.settings.transport == "h2" {
                 cmd.arg("--fragment");
             }
             match self.settings.protocol.as_str() {
@@ -192,7 +194,10 @@ impl App {
                     self.state = State::Connecting;
                     self.engine = Some(child);
                 }
-                Err(e) => self.error = Some(format!("Could not start Aether: {e}")),
+                Err(e) => {
+                    self.active_settings = None;
+                    self.error = Some(format!("Could not start Aether: {e}"));
+                },
             }
         }
     }
@@ -200,9 +205,10 @@ impl App {
     fn stop(&mut self) {
         if self.state == State::Disconnected { return; }
         self.state = State::Disconnecting;
+        let active = self.active_settings.take().unwrap_or_else(|| self.settings.clone());
         #[cfg(windows)]
         {
-            if self.settings.route_mode == "system-proxy" {
+            if active.route_mode == "system-proxy" {
                 if let Err(e) = platform::restore_proxy(&self.proxy_backup) {
                     self.log(format!("[RESTORE-WARN] {e}"));
                 } else {
@@ -249,27 +255,28 @@ impl App {
         }
 
         if self.state == State::Connecting {
-            let endpoint = if self.settings.route_mode == "system-proxy" {
-                &self.settings.http_address
+            let active = self.active_settings.clone().unwrap_or_else(|| self.settings.clone());
+            let endpoint = if active.route_mode == "system-proxy" {
+                &active.http_address
             } else {
-                &self.settings.socks_address
+                &active.socks_address
             };
             if probe(endpoint) {
                 #[cfg(windows)]
                 {
-                    let result = if self.settings.route_mode == "system-proxy" {
-                        platform::enable_proxy(&self.settings.http_address, &self.proxy_backup)
+                    let result = if active.route_mode == "system-proxy" {
+                        platform::enable_proxy(&active.http_address, &self.proxy_backup)
                     } else {
                         let exe = std::env::current_exe().ok()
                             .and_then(|p| p.parent().map(|d| d.join("tun2socks.exe")))
                             .unwrap_or_else(|| PathBuf::from("tun2socks.exe"));
-                        platform::start_tun(&exe, &self.settings.socks_address, &self.tun_marker, self.active_peer.as_deref())
+                        platform::start_tun(&exe, &active.socks_address, &self.tun_marker, self.active_peer.as_deref())
                             .map(|child| { self.tun = Some(child); self.tun_ready = true; })
                     };
                     match result {
                         Ok(()) => {
                             self.state = State::Connected;
-                            self.log(if self.settings.route_mode == "tun" {
+                            self.log(if active.route_mode == "tun" {
                                 "[TUN] IPv4 traffic routed through Wintun → Aether."
                             } else {
                                 "[PROXY] Windows Internet Settings proxy enabled."
@@ -333,6 +340,11 @@ fn forward<R: std::io::Read>(reader: R, tx: Sender<String>, tag: &'static str) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        if self.settings.protocol == "wg" && self.settings.noize == "firewall" {
+            self.settings.noize = "balanced".into();
+        } else if self.settings.protocol != "wg" && self.settings.noize == "balanced" {
+            self.settings.noize = "firewall".into();
+        }
         ctx.request_repaint_after(Duration::from_millis(300));
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
