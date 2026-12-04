@@ -8,6 +8,17 @@ use std::{
     time::{Duration, Instant},
 };
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+use std::os::windows::process::CommandExt;
+use std::os::windows::ffi::OsStrExt;
+use std::ffi::{OsStr, c_void};
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn hidden_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
 
 const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 const TUN_NAME: &str = "wintun";
@@ -76,15 +87,21 @@ pub fn is_admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }
 
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(hwnd: *mut c_void, operation: *const u16, file: *const u16,
+        parameters: *const u16, directory: *const u16, show_cmd: i32) -> *mut c_void;
+}
+
 pub fn launch_elevated() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot locate application: {e}"))?;
-    let escaped = exe.to_string_lossy().replace("'", "''");
-    let script = format!("Start-Process -FilePath '{}' -ArgumentList '--auto-connect' -Verb RunAs", escaped);
-    let status = Command::new("powershell")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script.as_str()])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .status().map_err(|e| format!("Could not request Windows elevation: {e}"))?;
-    if status.success() { Ok(()) } else { Err("Elevation was cancelled or Windows refused the UAC request.".into()) }
+    let verb: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let args: Vec<u16> = OsStr::new("--auto-connect").encode_wide().chain(Some(0)).collect();
+    let result = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), args.as_ptr(), std::ptr::null(), 1) } as isize;
+    if result > 32 { Ok(()) } else {
+        Err("Windows elevation was cancelled or refused. Approve the UAC prompt to enable the device-wide IPv4 tunnel.".into())
+    }
 }
 
 pub fn enable_proxy(http_address: &str, backup_path: &Path) -> Result<(), String> {
@@ -203,7 +220,7 @@ fn snapshot_managed_value(http_address: &str) -> String {
 
 fn refresh_dns() {
     refresh_wininet();
-    let _ = Command::new("ipconfig").arg("/flushdns")
+    let _ = hidden_command("ipconfig").arg("/flushdns")
         .stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
@@ -218,7 +235,7 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
 
     let physical = default_physical_route()?;
     let proxy_uri = format!("socks5://{socks_address}");
-    let mut child = Command::new(executable)
+    let mut child = hidden_command(executable)
         .args([
             "--device", "wintun",
             "--proxy", proxy_uri.as_str(),
@@ -331,7 +348,7 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
 
     for route in &journal.routes {
         let if_index = route.if_index.to_string();
-        match Command::new("route")
+        match hidden_command("route")
             .args(["delete", route.network.as_str(), "mask", route.mask.as_str(), route.gateway.as_str(), "if", if_index.as_str()])
             .stdout(Stdio::null()).stderr(Stdio::null()).status() {
             Ok(status) if status.success() => {},
@@ -344,11 +361,11 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
     }
 
     let tun_name_arg = format!("name={TUN_NAME}");
-    let _ = Command::new("netsh").args([
+    let _ = hidden_command("netsh").args([
         "interface", "ipv4", "set", "dnsservers",
         tun_name_arg.as_str(), "dhcp",
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    let _ = Command::new("netsh").args([
+    let _ = hidden_command("netsh").args([
         "interface", "ipv4", "set", "address",
         tun_name_arg.as_str(), "source=dhcp",
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -396,7 +413,7 @@ fn add_managed_route(
     journal.routes.push(entry.clone());
     let bytes = serde_json::to_vec(journal).map_err(|e| e.to_string())?;
     if let Err(error) = fs::write(marker, bytes) {
-        let _ = Command::new("route")
+        let _ = hidden_command("route")
             .args(["delete", network, "mask", mask, gateway, "if", if_index_text.as_str()])
             .stdout(Stdio::null()).stderr(Stdio::null()).status();
         journal.routes.pop();
@@ -406,7 +423,7 @@ fn add_managed_route(
 }
 
 fn run_checked(program: &str, args: &[&str]) -> Result<(), String> {
-    let output = Command::new(program).args(args).output()
+    let output = hidden_command(program).args(args).output()
         .map_err(|e| format!("Could not execute {program}: {e}"))?;
     if output.status.success() { return Ok(()); }
     Err(format!(
@@ -417,7 +434,7 @@ fn run_checked(program: &str, args: &[&str]) -> Result<(), String> {
 }
 
 fn powershell(script: &str) -> Result<String, String> {
-    let output = Command::new("powershell.exe")
+    let output = hidden_command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
         .output().map_err(|e| format!("PowerShell could not run: {e}"))?;
     if !output.status.success() {
@@ -450,7 +467,7 @@ fn wait_for_tun_adapter() -> Result<u32, String> {
 
 pub fn kill_process_tree(child: &mut Child) {
     let pid = child.id().to_string();
-    let _ = Command::new("taskkill").args(["/PID", pid.as_str(), "/T", "/F"])
+    let _ = hidden_command("taskkill").args(["/PID", pid.as_str(), "/T", "/F"])
         .stdout(Stdio::null()).stderr(Stdio::null()).status();
     let _ = child.kill();
     let _ = child.wait();
