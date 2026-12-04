@@ -229,7 +229,7 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
         return Err(format!("Could not write initial TUN recovery journal: {e}"));
     }
 
-    let result = (|| {
+    let result: Result<(), String> = (|| {
         let tun_index = wait_for_tun_adapter()?;
         let tun_name_arg = format!("name={TUN_NAME}");
         let tun_addr_arg = format!("addr={TUN_ADDRESS}");
