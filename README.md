@@ -47,7 +47,7 @@ A Windows 10/11 x64 desktop client for Cloudflare WARP using the **Aether** tunn
 ## Important network behaviour and limitations
 
 1. **True TUN currently routes IPv4 only.** IPv6 is not captured by this build. Select IPv4 while using True TUN. If your Windows network has working IPv6, IPv6 traffic may continue outside this tunnel; this build does not claim a zero-leak or IPv6 kill-switch guarantee.
-2. TUN mode requires an elevated Administrator session because it configures a virtual adapter and Windows routes. System Proxy mode normally does not require elevation.
+2. The desktop app starts as a normal user. When you enable True TUN, it requests Windows UAC approval and relaunches an elevated session because creating a virtual adapter and changing system routes are privileged Windows operations. System Proxy mode normally does not require elevation. Windows does not permit a standard-user app to silently grant itself those privileges.
 3. TUN mode adds physical-interface routes for the known Cloudflare Anycast ranges and the selected IPv4 peer when Aether reports it. This avoids routing the outer tunnel back into itself. If Aether uses a gateway outside those ranges and its peer is not detected in logs, validate routing on that network before relying on TUN.
 4. The System Proxy option affects applications that honour Windows/WinINET proxy settings. Some apps, games, services and command-line tools ignore them.
 5. The UI performs a real proxy CONNECT check before applying routes. Aether also performs its own tunnel data-plane validation. The app does not yet run a separate external IP/DNS leak test.
@@ -69,7 +69,7 @@ Extract the ZIP to a permanent folder. Do not move the EXE away from the three e
 
 1. Extract the ZIP.
 2. Run `WARP-Tunnel.exe`.
-3. For all-IPv4 routing, choose **True TUN · Wintun** and run as Administrator.
+3. For all-IPv4 routing, choose **True TUN · Wintun**. The app requests UAC approval when needed; you do not need to manually choose “Run as administrator”.
 4. For browser/system proxy routing, choose **Windows System Proxy**.
 5. Leave the default MASQUE + HTTP/2 settings initially and press Connect.
 6. Press Disconnect before closing the app or switching routing modes.
