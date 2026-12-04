@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -368,6 +370,14 @@ fn forward<R: std::io::Read>(reader: R, tx: Sender<String>, tag: &'static str) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = egui::Color32::from_rgb(8, 11, 17);
+        visuals.window_fill = egui::Color32::from_rgb(14, 19, 29);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(5, 8, 13);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(24, 32, 45);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(35, 49, 66);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(0, 105, 83);
+        ctx.set_visuals(visuals);
         if self.settings.protocol == "wg" && self.settings.noize == "firewall" {
             self.settings.noize = "balanced".into();
         } else if self.settings.protocol != "wg" && self.settings.noize == "balanced" {
@@ -398,6 +408,13 @@ impl eframe::App for App {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
                 ui.add_space(6.0);
             }
+            ui.horizontal(|ui| {
+                ui.label("Active gateway");
+                ui.monospace(self.active_peer.as_deref().unwrap_or("Waiting for Aether scan…"));
+                ui.separator();
+                ui.label(if self.settings.route_mode == "tun" { "IPv4 · Wintun" } else { "WinINET proxy" });
+            });
+            ui.add_space(8.0);
             ui.columns(2, |cols| {
                 cols[0].group(|ui| {
                     ui.heading("Tunnel configuration");
