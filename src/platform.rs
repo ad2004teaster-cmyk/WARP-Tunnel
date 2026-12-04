@@ -1,0 +1,248 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    net::Ipv4Addr,
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+
+const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+const TUN_NAME: &str = "wintun";
+const TUN_ADDRESS: &str = "10.0.85.2";
+const TUN_MASK: &str = "255.255.255.0";
+const TUN_GATEWAY: &str = "10.0.85.1";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ProxySnapshot {
+    proxy_enable: Option<u32>,
+    proxy_server: Option<String>,
+    proxy_override: Option<String>,
+    auto_config_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PhysicalRoute {
+    gateway: Ipv4Addr,
+    if_index: u32,
+    interface_name: String,
+}
+
+pub fn is_admin() -> bool {
+    Command::new("net").arg("session")
+        .stdout(Stdio::null()).stderr(Stdio::null())
+        .status().map(|s| s.success()).unwrap_or(false)
+}
+
+pub fn enable_proxy(http_address: &str, backup_path: &Path) -> Result<(), String> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey_with_flags(INTERNET_SETTINGS, winreg::enums::KEY_READ | winreg::enums::KEY_WRITE)
+        .map_err(|e| format!("Cannot open Windows Internet Settings: {e}"))?;
+
+    if !backup_path.exists() {
+        let snapshot = ProxySnapshot {
+            proxy_enable: key.get_value("ProxyEnable").ok(),
+            proxy_server: key.get_value("ProxyServer").ok(),
+            proxy_override: key.get_value("ProxyOverride").ok(),
+            auto_config_url: key.get_value("AutoConfigURL").ok(),
+        };
+        let json = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
+        fs::write(backup_path, json).map_err(|e| format!("Could not save proxy backup: {e}"))?;
+    }
+
+    key.set_value("ProxyEnable", &1u32).map_err(|e| e.to_string())?;
+    key.set_value("ProxyServer", &format!("http={http_address};https={http_address}"))
+        .map_err(|e| e.to_string())?;
+    key.set_value("ProxyOverride", &"localhost;127.*;192.168.*;<local>".to_string())
+        .map_err(|e| e.to_string())?;
+    refresh_dns();
+    Ok(())
+}
+
+pub fn restore_proxy(backup_path: &Path) -> Result<(), String> {
+    if !backup_path.exists() { return Ok(()); }
+    let bytes = fs::read(backup_path).map_err(|e| format!("Cannot read proxy backup: {e}"))?;
+    let snapshot: ProxySnapshot = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Proxy backup is invalid: {e}"))?;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey_with_flags(INTERNET_SETTINGS, winreg::enums::KEY_READ | winreg::enums::KEY_WRITE)
+        .map_err(|e| format!("Cannot open Windows Internet Settings for restore: {e}"))?;
+
+    restore_value(&key, "ProxyEnable", snapshot.proxy_enable)?;
+    restore_value(&key, "ProxyServer", snapshot.proxy_server)?;
+    restore_value(&key, "ProxyOverride", snapshot.proxy_override)?;
+    restore_value(&key, "AutoConfigURL", snapshot.auto_config_url)?;
+    refresh_dns();
+    fs::remove_file(backup_path).map_err(|e| format!("Settings restored, but backup could not be removed: {e}"))?;
+    Ok(())
+}
+
+fn restore_value<T: winreg::types::ToRegValue>(key: &RegKey, name: &str, value: Option<T>) -> Result<(), String> {
+    match value {
+        Some(value) => key.set_value(name, &value).map_err(|e| e.to_string()),
+        None => {
+            match key.delete_value(name) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+}
+
+fn refresh_dns() {
+    let _ = Command::new("ipconfig").arg("/flushdns")
+        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path) -> Result<Child, String> {
+    if !is_admin() { return Err("Administrator privileges are required for True TUN.".into()); }
+    if !executable.is_file() {
+        return Err(format!("tun2socks.exe was not found: {}", executable.display()));
+    }
+    if !socks_address.starts_with("127.0.0.1:") {
+        return Err("The Aether SOCKS5 listener must remain bound to 127.0.0.1.".into());
+    }
+
+    let physical = default_physical_route()?;
+    let mut child = Command::new(executable)
+        .args([
+            "--device", "wintun",
+            "--proxy", &format!("socks5://{socks_address}"),
+            "--interface", &physical.interface_name,
+            "--loglevel", "warn",
+        ])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map_err(|e| format!("Could not launch tun2socks: {e}"))?;
+
+    let result = (|| {
+        let tun_index = wait_for_tun_adapter()?;
+        run_checked("netsh", &[
+            "interface", "ipv4", "set", "address",
+            &format!("name={TUN_NAME}"), "static", TUN_ADDRESS, TUN_MASK, TUN_GATEWAY,
+        ])?;
+        run_checked("netsh", &[
+            "interface", "ipv4", "set", "interface", TUN_NAME, "metric=1", "mtu=1360,
+        ])?;
+
+        // Keep Cloudflare's known Anycast ranges on the physical interface so
+        // the outer MASQUE connection cannot be routed back into its own tunnel.
+        add_route("162.159.192.0", "255.255.192.0", &physical.gateway.to_string(), physical.if_index)?;
+        add_route("188.114.96.0", "255.255.240.0", &physical.gateway.to_string(), physical.if_index)?;
+
+        // Split default route: unlike replacing 0/0, this preserves more specific
+        // local routes while sending IPv4 Internet destinations through Wintun.
+        add_route("0.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
+        add_route("128.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
+
+        run_checked("netsh", &[
+            "interface", "ipv4", "set", "dnsservers",
+            &format!("name={TUN_NAME}"), "static", "1.1.1.1", "primary", "validate=no",
+        ])?;
+        fs::write(marker, b"managed-tun-v1").map_err(|e| format!("Could not write TUN recovery marker: {e}"))?;
+        refresh_dns();
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        let _ = cleanup_routes();
+        kill_process_tree(&mut child);
+        return Err(format!("True TUN setup failed and rollback was attempted: {error}"));
+    }
+    Ok(child)
+}
+
+pub fn stop_tun(child: &mut Option<Child>, marker: &Path) -> Result<(), String> {
+    let cleanup = cleanup_routes();
+    if let Some(mut process) = child.take() { kill_process_tree(&mut process); }
+    let _ = fs::remove_file(marker);
+    refresh_dns();
+    cleanup
+}
+
+pub fn recover_tun_routes() -> Result<(), String> {
+    if !is_admin() {
+        return Err("A previous TUN session left a recovery marker. Run once as Administrator to restore routes.".into());
+    }
+    cleanup_routes()
+}
+
+fn cleanup_routes() -> Result<(), String> {
+    let mut errors = Vec::new();
+    for (network, mask) in [
+        ("0.0.0.0", "128.0.0.0"),
+        ("128.0.0.0", "128.0.0.0"),
+        ("162.159.192.0", "255.255.192.0"),
+        ("188.114.96.0", "255.255.240.0"),
+    ] {
+        let output = Command::new("route").args(["delete", network, "mask", mask])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status();
+        if let Ok(status) = output {
+            if !status.success() { /* Route may already be absent. */ }
+        } else if let Err(e) = output { errors.push(e.to_string()); }
+    }
+    let _ = Command::new("netsh").args([
+        "interface", "ipv4", "set", "dnsservers",
+        &format!("name={TUN_NAME}"), "dhcp",
+    ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+fn add_route(network: &str, mask: &str, gateway: &str, if_index: u32) -> Result<(), String> {
+    run_checked("route", &[
+        "add", network, "mask", mask, gateway, "metric", "1", "if", &if_index.to_string(),
+    ])
+}
+
+fn run_checked(program: &str, args: &[&str]) -> Result<(), String> {
+    let output = Command::new(program).args(args).output()
+        .map_err(|e| format!("Could not execute {program}: {e}"))?;
+    if output.status.success() { return Ok(()); }
+    Err(format!(
+        "{program} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+fn powershell(script: &str) -> Result<String, String> {
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .output().map_err(|e| format!("PowerShell could not run: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn default_physical_route() -> Result<PhysicalRoute, String> {
+    let script = r"$r = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | Where-Object {$_.NextHop -ne '0.0.0.0'} | Sort-Object RouteMetric | Select-Object -First 1; if ($null -eq $r) { throw 'No IPv4 default route found' }; $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex; Write-Output ($r.NextHop + '|' + $r.InterfaceIndex + '|' + $a.Name)";
+    let output = powershell(script)?;
+    let parts: Vec<&str> = output.split('|').collect();
+    if parts.len() != 3 { return Err(format!("Unexpected default route response: {output}")); }
+    let gateway: Ipv4Addr = parts[0].parse().map_err(|_| "Invalid physical gateway address".to_string())?;
+    let if_index = parts[1].parse().map_err(|_| "Invalid physical interface index".to_string())?;
+    Ok(PhysicalRoute { gateway, if_index, interface_name: parts[2].to_string() })
+}
+
+fn wait_for_tun_adapter() -> Result<u32, String> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        let result = powershell("$a = Get-NetAdapter -Name 'wintun' -ErrorAction SilentlyContinue; if ($a) { Write-Output $a.ifIndex }");
+        if let Ok(value) = result {
+            if let Ok(index) = value.trim().parse::<u32>() { return Ok(index); }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err("Timed out waiting for the Wintun adapter. Check that wintun.dll is beside tun2socks.exe.".into())
+}
+
+pub fn kill_process_tree(child: &mut Child) {
+    let pid = child.id().to_string();
+    let _ = Command::new("taskkill").args(["/PID", &pid, "/T", "/F"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
