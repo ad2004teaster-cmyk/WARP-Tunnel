@@ -72,6 +72,7 @@ struct App {
     logs: Vec<String>,
     error: Option<String>,
     show_about: bool,
+    auto_connect: bool,
 }
 
 impl App {
@@ -115,6 +116,7 @@ impl App {
             ],
             error: None,
             show_about: false,
+            auto_connect: std::env::args().any(|arg| arg == "--auto-connect"),
         }
     }
 
@@ -164,8 +166,13 @@ impl App {
                 return;
             }
             if self.settings.route_mode == "tun" && !platform::is_admin() {
-                self.error = Some("True TUN requires Administrator privileges. Restart WARP-Tunnel as Administrator, or select System Proxy.".into());
-                return;
+                match platform::launch_elevated() {
+                    Ok(()) => std::process::exit(0),
+                    Err(e) => {
+                        self.error = Some(format!("Windows needs your approval to enable device-wide TUN. {e}"));
+                        return;
+                    }
+                }
             }
             if self.settings.route_mode == "tun" && self.settings.ip_version != "4" {
                 self.error = Some("This TUN build currently routes IPv4 only. Select IPv4 for the engine to avoid an IPv6 gateway routing loop.".into());
