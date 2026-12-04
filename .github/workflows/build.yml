@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -14,19 +13,27 @@ jobs:
   windows-x64:
     runs-on: windows-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.ref_name }}
+      - name: Download source archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repo = $env:GITHUB_REPOSITORY
+          $ref = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_REF.StartsWith("refs/tags/")) {
+            $url = "https://codeload.github.com/$repo/zip/refs/tags/$ref"
+          } else {
+            $url = "https://codeload.github.com/$repo/zip/refs/heads/$ref"
+          }
+          Invoke-WebRequest -Uri $url -OutFile source.zip
+          Expand-Archive source.zip source -Force
+          $sourceDir = Get-ChildItem source -Directory | Select-Object -First 1
+          if (-not $sourceDir) { throw "Source archive was empty" }
+          Get-ChildItem $sourceDir.FullName -Force | Copy-Item -Destination $PWD -Recurse -Force
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@v2
 
       - name: Build desktop client
         run: cargo build --release --target x86_64-pc-windows-msvc
