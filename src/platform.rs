@@ -196,7 +196,7 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
             "--interface", physical.interface_name.as_str(),
             "--loglevel", "warn",
         ])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("Could not launch tun2socks: {e}"))?;
 
     let clean_peer = peer_ip.and_then(|raw| raw.parse::<Ipv4Addr>().ok()).map(|ip| ip.to_string());
