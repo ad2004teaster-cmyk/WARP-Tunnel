@@ -319,7 +319,7 @@ fn parse_peer_ip(line: &str) -> Option<String> {
 }
 
 fn is_loopback_socket(addr: &str) -> bool {
-    addr.parse::<std::net::SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false)
+    addr.parse::<std::net::SocketAddr>().map(|a| a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).unwrap_or(false)
 }
 
 fn probe(addr: &str) -> bool {
