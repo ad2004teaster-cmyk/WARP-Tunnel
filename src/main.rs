@@ -155,8 +155,8 @@ impl App {
                     return;
                 }
             }
-            if self.settings.route_mode == "tun" && self.tun_marker.exists() {
-                self.error = Some("A previous TUN recovery is still pending. Restart WARP-Tunnel as Administrator before enabling True TUN.".into());
+            if self.tun_marker.exists() {
+                self.error = Some("A previous TUN recovery is still pending. Restart WARP-Tunnel as Administrator to restore the Windows routes before reconnecting.".into());
                 return;
             }
             if self.settings.route_mode == "tun" && !platform::is_admin() {
