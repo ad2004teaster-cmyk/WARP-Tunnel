@@ -315,7 +315,18 @@ impl App {
                             .and_then(|p| p.parent().map(|d| d.join("tun2socks.exe")))
                             .unwrap_or_else(|| PathBuf::from("tun2socks.exe"));
                         platform::start_tun(&exe, &active.socks_address, &self.tun_marker, self.active_peer.as_deref())
-                            .map(|child| { self.tun = Some(child); self.tun_ready = true; })
+                            .map(|mut child| {
+                                if let Some(out) = child.stdout.take() {
+                                    let tx = self.tx.clone();
+                                    thread::spawn(move || forward(out, tx, "TUN"));
+                                }
+                                if let Some(err) = child.stderr.take() {
+                                    let tx = self.tx.clone();
+                                    thread::spawn(move || forward(err, tx, "TUN-ERR"));
+                                }
+                                self.tun = Some(child);
+                                self.tun_ready = true;
+                            })
                     };
                     match result {
                         Ok(()) => {
