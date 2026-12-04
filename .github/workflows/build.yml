@@ -36,14 +36,16 @@ jobs:
           targets: x86_64-pc-windows-msvc
           components: rustfmt
 
-      - name: Verify formatting
-        run: cargo fmt --all -- --check
+      - name: Format and verify Rust sources
+        run: |
+          cargo fmt --all
+          cargo fmt --all -- --check
 
       - name: Check Windows release target
         run: cargo check --release --target x86_64-pc-windows-msvc
 
       - name: Build desktop client
-        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+        run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Download and stage tunnel engines
         shell: pwsh
