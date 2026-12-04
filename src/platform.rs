@@ -97,7 +97,7 @@ fn refresh_dns() {
         .stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
-pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path) -> Result<Child, String> {
+pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip: Option<&str>) -> Result<Child, String> {
     if !is_admin() { return Err("Administrator privileges are required for True TUN.".into()); }
     if !executable.is_file() {
         return Err(format!("tun2socks.exe was not found: {}", executable.display()));
@@ -127,10 +127,12 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path) -> Resul
             "interface", "ipv4", "set", "interface", TUN_NAME, "metric=1", "mtu=1360",
         ])?;
 
+        let clean_peer = peer_ip.and_then(|raw| raw.parse::<Ipv4Addr>().ok()).map(|ip| ip.to_string());
         let journal = TunMarker {
             physical_gateway: physical.gateway.to_string(),
             physical_if_index: physical.if_index,
             tun_if_index: tun_index,
+            peer_ip: clean_peer.clone(),
         };
         fs::write(marker, serde_json::to_vec(&journal).map_err(|e| e.to_string())?)
             .map_err(|e| format!("Could not write TUN recovery journal: {e}"))?;
@@ -139,6 +141,9 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path) -> Resul
         // the outer MASQUE connection cannot be routed back into its own tunnel.
         add_route("162.159.192.0", "255.255.192.0", &physical.gateway.to_string(), physical.if_index)?;
         add_route("188.114.96.0", "255.255.240.0", &physical.gateway.to_string(), physical.if_index)?;
+        if let Some(peer) = clean_peer.as_deref() {
+            add_route(peer, "255.255.255.255", &physical.gateway.to_string(), physical.if_index)?;
+        }
 
         // Split default route: unlike replacing 0/0, this preserves more specific
         // local routes while sending IPv4 Internet destinations through Wintun.
@@ -174,6 +179,7 @@ struct TunMarker {
     physical_gateway: String,
     physical_if_index: u32,
     tun_if_index: u32,
+    peer_ip: Option<String>,
 }
 
 pub fn recover_tun_routes(marker: &Path) -> Result<(), String> {
@@ -211,6 +217,14 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
         "interface", "ipv4", "set", "dnsservers",
         &format!("name={TUN_NAME}"), "dhcp",
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if let Some(peer) = journal.peer_ip.as_deref() {
+        match Command::new("route")
+            .args(["delete", peer, "mask", "255.255.255.255", &journal.physical_gateway])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status() {
+            Ok(_) => {},
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
     let _ = (journal.physical_if_index, journal.tun_if_index);
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
