@@ -67,10 +67,13 @@ pub fn recover_engine_process(marker: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[link(name = "shell32")]
+extern "system" {
+    fn IsUserAnAdmin() -> i32;
+}
+
 pub fn is_admin() -> bool {
-    Command::new("net").arg("session")
-        .stdout(Stdio::null()).stderr(Stdio::null())
-        .status().map(|s| s.success()).unwrap_or(false)
+    unsafe { IsUserAnAdmin() != 0 }
 }
 
 pub fn enable_proxy(http_address: &str, backup_path: &Path) -> Result<(), String> {
