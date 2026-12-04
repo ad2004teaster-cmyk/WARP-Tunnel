@@ -21,6 +21,7 @@ struct ProxySnapshot {
     proxy_server: Option<String>,
     proxy_override: Option<String>,
     auto_config_url: Option<String>,
+    managed_proxy_server: String,
 }
 
 #[derive(Debug, Clone)]
@@ -54,16 +55,17 @@ pub fn enable_proxy(http_address: &str, backup_path: &Path) -> Result<(), String
             proxy_server: key.get_value("ProxyServer").ok(),
             proxy_override: key.get_value("ProxyOverride").ok(),
             auto_config_url: key.get_value("AutoConfigURL").ok(),
+            managed_proxy_server: format!("http={http_address};https={http_address}"),
         };
         let json = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
         fs::write(backup_path, json).map_err(|e| format!("Could not save proxy backup: {e}"))?;
     }
 
-    key.set_value("ProxyEnable", &1u32).map_err(|e| e.to_string())?;
-    key.set_value("ProxyServer", &format!("http={http_address};https={http_address}"))
+    key.set_value("ProxyServer", &snapshot_managed_value(http_address))
         .map_err(|e| e.to_string())?;
     key.set_value("ProxyOverride", &"localhost;127.*;192.168.*;<local>".to_string())
         .map_err(|e| e.to_string())?;
+    key.set_value("ProxyEnable", &1u32).map_err(|e| e.to_string())?;
     refresh_dns();
     Ok(())
 }
@@ -76,6 +78,12 @@ pub fn restore_proxy(backup_path: &Path) -> Result<(), String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = hkcu.open_subkey_with_flags(INTERNET_SETTINGS, winreg::enums::KEY_READ | winreg::enums::KEY_WRITE)
         .map_err(|e| format!("Cannot open Windows Internet Settings for restore: {e}"))?;
+    let current_server: Option<String> = key.get_value("ProxyServer").ok();
+    let current_enabled: Option<u32> = key.get_value("ProxyEnable").ok();
+    if current_server.as_deref() != Some(snapshot.managed_proxy_server.as_str()) || current_enabled != Some(1) {
+        fs::remove_file(backup_path).map_err(|e| format!("Proxy settings were changed outside WARP-Tunnel; backup cleanup failed: {e}"))?;
+        return Err("Windows proxy settings changed while WARP-Tunnel was connected. They were left untouched rather than overwritten.".into());
+    }
 
     restore_u32(&key, "ProxyEnable", snapshot.proxy_enable)?;
     restore_string(&key, "ProxyServer", snapshot.proxy_server)?;
@@ -118,6 +126,10 @@ fn refresh_wininet() {
         let _ = InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0);
         let _ = InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0);
     }
+}
+
+fn snapshot_managed_value(http_address: &str) -> String {
+    format!("http={http_address};https={http_address}")
 }
 
 fn refresh_dns() {
