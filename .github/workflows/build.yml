@@ -1,4 +1,4 @@
-name: Build Windows app
+name: Build WARP-Tunnel for Windows
 
 on:
   push:
@@ -8,27 +8,76 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  build-windows:
+  windows-x64:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build release
-        run: cargo build --release
-      - name: Package
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build desktop client
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Download and stage tunnel engines
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/warp-tunnel.exe dist/
-          Copy-Item README.md dist/
-          New-Item -ItemType Directory -Force -Path dist/scripts | Out-Null
-          Copy-Item scripts/install-aether.ps1 dist/scripts/
-          Compress-Archive -Path dist/* -DestinationPath WARP-Tunnel-windows-x86_64.zip
-      - uses: actions/upload-artifact@v4
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist, third_party | Out-Null
+
+          Write-Host "Downloading Aether core..."
+          Invoke-WebRequest "https://github.com/CluvexStudio/Aether/releases/latest/download/aether-windows-x86_64.zip" -OutFile aether.zip
+          Expand-Archive aether.zip aether-extract -Force
+          $aether = Get-ChildItem aether-extract -Filter aether.exe -Recurse | Select-Object -First 1
+          if (-not $aether) { throw "Aether archive did not contain aether.exe" }
+          Copy-Item $aether.FullName dist/aether.exe
+
+          Write-Host "Downloading tun2socks..."
+          Invoke-WebRequest "https://github.com/xjasonlyu/tun2socks/releases/latest/download/tun2socks-windows-amd64.zip" -OutFile tun2socks.zip
+          Expand-Archive tun2socks.zip tun2socks-extract -Force
+          $tun = Get-ChildItem tun2socks-extract -Recurse -File | Where-Object { $_.Name -in @("tun2socks-windows-amd64.exe", "tun2socks.exe") } | Select-Object -First 1
+          if (-not $tun) { throw "tun2socks archive did not contain the Windows amd64 executable" }
+          Copy-Item $tun.FullName dist/tun2socks.exe
+
+          Write-Host "Downloading Wintun runtime..."
+          Invoke-WebRequest "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
+          Expand-Archive wintun.zip wintun-extract -Force
+          $wintun = Get-ChildItem wintun-extract -Filter wintun.dll -Recurse | Where-Object { $_.FullName -match "amd64" } | Select-Object -First 1
+          if (-not $wintun) { throw "Wintun x64 DLL not found" }
+          Copy-Item $wintun.FullName dist/wintun.dll
+
+          Copy-Item target/x86_64-pc-windows-msvc/release/warp-tunnel.exe dist/WARP-Tunnel.exe
+          Copy-Item README.md dist/README.md
+          Copy-Item THIRD-PARTY-NOTICES.md dist/THIRD-PARTY-NOTICES.md
+          New-Item -ItemType Directory -Force -Path dist/licenses | Out-Null
+          Invoke-WebRequest "https://raw.githubusercontent.com/CluvexStudio/Aether/main/LICENSE" -OutFile dist/licenses/AETHER-LICENSE
+          Invoke-WebRequest "https://raw.githubusercontent.com/WireGuard/wintun/master/LICENSE" -OutFile dist/licenses/WINTUN-LICENSE
+          Invoke-WebRequest "https://raw.githubusercontent.com/xjasonlyu/tun2socks/master/LICENSE" -OutFile dist/licenses/TUN2SOCKS-LICENSE
+
+          Get-ChildItem dist -Recurse -File | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLower())  $($_.Path.Substring((Get-Location).Path.Length + 1))"
+          } | Set-Content dist/SHA256SUMS.txt
+
+          Compress-Archive -Path dist/* -DestinationPath WARP-Tunnel-windows-x86_64.zip -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
         with:
           name: WARP-Tunnel-windows-x86_64
           path: WARP-Tunnel-windows-x86_64.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: WARP-Tunnel-windows-x86_64.zip
