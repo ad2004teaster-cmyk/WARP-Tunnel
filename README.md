@@ -55,7 +55,7 @@ A Windows 10/11 x64 desktop client for Cloudflare WARP using the **Aether** tunn
 
 ## Download
 
-Open **Actions → latest successful Windows build → Artifacts → WARP-Tunnel-windows-x86_64**. The ZIP contains:
+Open **Actions → Build WARP-Tunnel for Windows → Run workflow** if no run has started automatically. After the run succeeds, open that run and choose **Artifacts → WARP-Tunnel-windows-x86_64**. The ZIP contains:
 
 - `WARP-Tunnel.exe`
 - `aether.exe`
