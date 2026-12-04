@@ -28,7 +28,7 @@ A Windows 10/11 x64 desktop client for Cloudflare WARP using the **Aether** tunn
 - **Aether** owns the WARP identity, MASQUE/HTTP2/HTTP3 and WireGuard transports, endpoint discovery, tunnel validation and local proxy servers.
 - **True TUN** uses the official Wintun runtime and tun2socks to forward Windows IPv4 packets into Aether's local SOCKS5 proxy.
 - **System Proxy** points Windows Internet Settings at Aether's local HTTP proxy.
-- The app checks the local proxy listener before enabling either route mode.
+- The app sends a real HTTP CONNECT or SOCKS5 CONNECT request to a test host through Aether before enabling either route mode.
 - Windows proxy settings are backed up and restored. TUN route changes are journaled so the app can attempt route recovery after an interrupted session.
 
 ## Features in this build
@@ -50,7 +50,7 @@ A Windows 10/11 x64 desktop client for Cloudflare WARP using the **Aether** tunn
 2. TUN mode requires an elevated Administrator session because it configures a virtual adapter and Windows routes. System Proxy mode normally does not require elevation.
 3. TUN mode adds physical-interface routes for the known Cloudflare Anycast ranges and the selected IPv4 peer when Aether reports it. This avoids routing the outer tunnel back into itself. If Aether uses a gateway outside those ranges and its peer is not detected in logs, validate routing on that network before relying on TUN.
 4. The System Proxy option affects applications that honour Windows/WinINET proxy settings. Some apps, games, services and command-line tools ignore them.
-5. The UI probes the local proxy socket. Aether performs its own tunnel data-plane validation before exposing its proxy, but this UI does not yet run a separate external IP/DNS leak test.
+5. The UI performs a real proxy CONNECT check before applying routes. Aether also performs its own tunnel data-plane validation. The app does not yet run a separate external IP/DNS leak test.
 6. If Windows shuts down unexpectedly during a TUN session, reopen WARP-Tunnel as Administrator once so it can process the saved route recovery journal. Keep the bundled binaries together in the same folder.
 
 ## Download
