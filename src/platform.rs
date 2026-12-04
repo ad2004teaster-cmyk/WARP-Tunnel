@@ -231,10 +231,13 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
 
     let result = (|| {
         let tun_index = wait_for_tun_adapter()?;
+        let tun_name_arg = format!("name={TUN_NAME}");
+        let tun_addr_arg = format!("addr={TUN_ADDRESS}");
+        let tun_mask_arg = format!("mask={TUN_MASK}");
         run_checked("netsh", &[
             "interface", "ipv4", "set", "address",
-            &format!("name={TUN_NAME}"), "source=static",
-            &format!("addr={TUN_ADDRESS}"), &format!("mask={TUN_MASK}"), "gateway=none",
+            tun_name_arg.as_str(), "source=static",
+            tun_addr_arg.as_str(), tun_mask_arg.as_str(), "gateway=none",
         ])?;
         run_checked("netsh", &[
             "interface", "ipv4", "set", "interface", TUN_NAME, "metric=1", "mtu=1360",
@@ -316,8 +319,9 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
     let mut errors = Vec::new();
 
     for route in &journal.routes {
+        let if_index = route.if_index.to_string();
         match Command::new("route")
-            .args(["delete", &route.network, "mask", &route.mask, &route.gateway, "if", &route.if_index.to_string()])
+            .args(["delete", route.network.as_str(), "mask", route.mask.as_str(), route.gateway.as_str(), "if", if_index.as_str()])
             .stdout(Stdio::null()).stderr(Stdio::null()).status() {
             Ok(status) if status.success() => {},
             Ok(_) if route_still_exists(route) => {
@@ -328,13 +332,14 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
         }
     }
 
+    let tun_name_arg = format!("name={TUN_NAME}");
     let _ = Command::new("netsh").args([
         "interface", "ipv4", "set", "dnsservers",
-        &format!("name={TUN_NAME}"), "dhcp",
+        tun_name_arg.as_str(), "dhcp",
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     let _ = Command::new("netsh").args([
         "interface", "ipv4", "set", "address",
-        &format!("name={TUN_NAME}"), "source=dhcp",
+        tun_name_arg.as_str(), "source=dhcp",
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
@@ -373,14 +378,15 @@ fn add_managed_route(
         gateway: gateway.to_string(),
         if_index,
     };
+    let if_index_text = if_index.to_string();
     run_checked("route", &[
-        "add", network, "mask", mask, gateway, "metric", "1", "if", &if_index.to_string(),
+        "add", network, "mask", mask, gateway, "metric", "1", "if", if_index_text.as_str(),
     ])?;
     journal.routes.push(entry.clone());
     let bytes = serde_json::to_vec(journal).map_err(|e| e.to_string())?;
     if let Err(error) = fs::write(marker, bytes) {
         let _ = Command::new("route")
-            .args(["delete", network, "mask", mask, gateway, "if", &if_index.to_string()])
+            .args(["delete", network, "mask", mask, gateway, "if", if_index_text.as_str()])
             .stdout(Stdio::null()).stderr(Stdio::null()).status();
         journal.routes.pop();
         return Err(format!("Could not update route recovery journal: {error}"));
@@ -433,7 +439,7 @@ fn wait_for_tun_adapter() -> Result<u32, String> {
 
 pub fn kill_process_tree(child: &mut Child) {
     let pid = child.id().to_string();
-    let _ = Command::new("taskkill").args(["/PID", &pid, "/T", "/F"])
+    let _ = Command::new("taskkill").args(["/PID", pid.as_str(), "/T", "/F"])
         .stdout(Stdio::null()).stderr(Stdio::null()).status();
     let _ = child.kill();
     let _ = child.wait();
