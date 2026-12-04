@@ -155,6 +155,10 @@ impl App {
                     return;
                 }
             }
+            if self.proxy_backup.exists() {
+                self.error = Some("A previous Windows proxy restore is still pending. Restart WARP-Tunnel as the same Windows user and restore the saved settings before reconnecting.".into());
+                return;
+            }
             if self.tun_marker.exists() {
                 self.error = Some("A previous TUN recovery is still pending. Restart WARP-Tunnel as Administrator to restore the Windows routes before reconnecting.".into());
                 return;
