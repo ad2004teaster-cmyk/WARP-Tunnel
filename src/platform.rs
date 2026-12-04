@@ -70,29 +70,51 @@ pub fn restore_proxy(backup_path: &Path) -> Result<(), String> {
     let key = hkcu.open_subkey_with_flags(INTERNET_SETTINGS, winreg::enums::KEY_READ | winreg::enums::KEY_WRITE)
         .map_err(|e| format!("Cannot open Windows Internet Settings for restore: {e}"))?;
 
-    restore_value(&key, "ProxyEnable", snapshot.proxy_enable)?;
-    restore_value(&key, "ProxyServer", snapshot.proxy_server)?;
-    restore_value(&key, "ProxyOverride", snapshot.proxy_override)?;
-    restore_value(&key, "AutoConfigURL", snapshot.auto_config_url)?;
+    restore_u32(&key, "ProxyEnable", snapshot.proxy_enable)?;
+    restore_string(&key, "ProxyServer", snapshot.proxy_server)?;
+    restore_string(&key, "ProxyOverride", snapshot.proxy_override)?;
+    restore_string(&key, "AutoConfigURL", snapshot.auto_config_url)?;
     refresh_dns();
     fs::remove_file(backup_path).map_err(|e| format!("Settings restored, but backup could not be removed: {e}"))?;
     Ok(())
 }
 
-fn restore_value<T: winreg::types::ToRegValue>(key: &RegKey, name: &str, value: Option<T>) -> Result<(), String> {
+fn restore_u32(key: &RegKey, name: &str, value: Option<u32>) -> Result<(), String> {
     match value {
         Some(value) => key.set_value(name, &value).map_err(|e| e.to_string()),
-        None => {
-            match key.delete_value(name) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e.to_string()),
-            }
-        }
+        None => match key.delete_value(name) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        },
+    }
+}
+
+fn restore_string(key: &RegKey, name: &str, value: Option<String>) -> Result<(), String> {
+    match value {
+        Some(value) => key.set_value(name, &value).map_err(|e| e.to_string()),
+        None => match key.delete_value(name) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        },
+    }
+}
+
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetSetOptionW(h_internet: *mut std::ffi::c_void, option: u32, buffer: *mut std::ffi::c_void, length: u32) -> i32;
+}
+
+fn refresh_wininet() {
+    unsafe {
+        let _ = InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0);
+        let _ = InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0);
     }
 }
 
 fn refresh_dns() {
+    refresh_wininet();
     let _ = Command::new("ipconfig").arg("/flushdns")
         .stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
@@ -202,6 +224,7 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
     for (network, mask, gateway) in [
         ("0.0.0.0", "128.0.0.0", TUN_GATEWAY.to_string()),
         ("128.0.0.0", "128.0.0.0", TUN_GATEWAY.to_string()),
+        ("0.0.0.0", "0.0.0.0", TUN_GATEWAY.to_string()),
         ("162.159.192.0", "255.255.192.0", journal.physical_gateway.clone()),
         ("188.114.96.0", "255.255.240.0", journal.physical_gateway.clone()),
     ] {
@@ -216,6 +239,10 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
     let _ = Command::new("netsh").args([
         "interface", "ipv4", "set", "dnsservers",
         &format!("name={TUN_NAME}"), "dhcp",
+    ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = Command::new("netsh").args([
+        "interface", "ipv4", "set", "address",
+        &format!("name={TUN_NAME}"), "source=dhcp",
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     if let Some(peer) = journal.peer_ip.as_deref() {
         match Command::new("route")
