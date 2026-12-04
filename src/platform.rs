@@ -294,8 +294,10 @@ pub fn recover_tun_routes(marker: &Path) -> Result<(), String> {
     let bytes = fs::read(marker).map_err(|e| format!("Cannot read TUN recovery journal: {e}"))?;
     let journal: TunMarker = serde_json::from_slice(&bytes)
         .map_err(|e| format!("TUN recovery journal is invalid: {e}"))?;
-    cleanup_routes(marker)?;
-    stop_orphan_tun(&journal);
+    let cleanup_result = cleanup_routes(marker);
+    let stop_result = stop_orphan_tun(&journal);
+    cleanup_result?;
+    stop_result?;
     let _ = fs::remove_file(marker);
     Ok(())
 }
@@ -328,13 +330,13 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
-fn stop_orphan_tun(journal: &TunMarker) {
+fn stop_orphan_tun(journal: &TunMarker) -> Result<(), String> {
     let escaped = journal.tun_executable.replace("'", "''");
     let script = format!(
         "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {}' -ErrorAction SilentlyContinue; if ($p -and $p.ExecutablePath -eq '{}') {{ Stop-Process -Id {} -Force -ErrorAction SilentlyContinue }}",
         journal.tun_pid, escaped, journal.tun_pid
     );
-    let _ = powershell(&script);
+    powershell(&script).map(|_| ())
 }
 
 fn add_managed_route(
