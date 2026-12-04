@@ -217,10 +217,6 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
 
     let clean_peer = peer_ip.and_then(|raw| raw.parse::<Ipv4Addr>().ok()).map(|ip| ip.to_string());
     let mut journal = TunMarker {
-        physical_gateway: physical.gateway.to_string(),
-        physical_if_index: physical.if_index,
-        tun_if_index: 0,
-        peer_ip: clean_peer.clone(),
         routes: Vec::new(),
         tun_pid: child.id(),
         tun_executable: executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf()).to_string_lossy().to_string(),
@@ -233,10 +229,6 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
 
     let result = (|| {
         let tun_index = wait_for_tun_adapter()?;
-        journal.tun_if_index = tun_index;
-        fs::write(marker, serde_json::to_vec(&journal).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("Could not update TUN recovery journal: {e}"))?;
-
         run_checked("netsh", &[
             "interface", "ipv4", "set", "address",
             &format!("name={TUN_NAME}"), "source=static",
@@ -293,10 +285,6 @@ struct RouteEntry {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct TunMarker {
-    physical_gateway: String,
-    physical_if_index: u32,
-    tun_if_index: u32,
-    peer_ip: Option<String>,
     routes: Vec<RouteEntry>,
     tun_pid: u32,
     tun_executable: String,
@@ -342,7 +330,6 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
         "interface", "ipv4", "set", "address",
         &format!("name={TUN_NAME}"), "source=dhcp",
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    let _ = (journal.physical_if_index, journal.tun_if_index);
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
