@@ -84,23 +84,19 @@ pub fn enable_proxy(http_address: &str, backup_path: &Path) -> Result<(), String
     let key = hkcu.open_subkey_with_flags(INTERNET_SETTINGS, winreg::enums::KEY_READ | winreg::enums::KEY_WRITE)
         .map_err(|e| format!("Cannot open Windows Internet Settings: {e}"))?;
 
-    let snapshot = if backup_path.exists() {
-        let bytes = fs::read(backup_path).map_err(|e| format!("Cannot read existing proxy backup: {e}"))?;
-        serde_json::from_slice::<ProxySnapshot>(&bytes)
-            .map_err(|e| format!("Existing proxy backup is invalid: {e}"))?
-    } else {
-        let snapshot = ProxySnapshot {
-            proxy_enable: key.get_value("ProxyEnable").ok(),
-            proxy_server: key.get_value("ProxyServer").ok(),
-            proxy_override: key.get_value("ProxyOverride").ok(),
-            auto_config_url: key.get_value("AutoConfigURL").ok(),
-            managed_proxy_server: format!("http={http_address};https={http_address}"),
-            managed_proxy_override: "localhost;127.*;192.168.*;<local>".into(),
-        };
-        let json = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
-        fs::write(backup_path, json).map_err(|e| format!("Could not save proxy backup: {e}"))?;
-        snapshot
+    if backup_path.exists() {
+        return Err("A previous Windows proxy recovery is still pending. Restart WARP-Tunnel as the same Windows user and restore the saved proxy settings before reconnecting.".into());
+    }
+    let snapshot = ProxySnapshot {
+        proxy_enable: key.get_value("ProxyEnable").ok(),
+        proxy_server: key.get_value("ProxyServer").ok(),
+        proxy_override: key.get_value("ProxyOverride").ok(),
+        auto_config_url: key.get_value("AutoConfigURL").ok(),
+        managed_proxy_server: format!("http={http_address};https={http_address}"),
+        managed_proxy_override: "localhost;127.*;192.168.*;<local>".into(),
     };
+    let json = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
+    fs::write(backup_path, json).map_err(|e| format!("Could not save proxy backup: {e}"))?;
 
     let apply_result = (|| {
         key.set_value("ProxyServer", &snapshot_managed_value(http_address)).map_err(|e| e.to_string())?;
