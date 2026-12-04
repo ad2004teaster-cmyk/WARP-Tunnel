@@ -1,8 +1,8 @@
-name: Build WARP-Tunnel for Windows
+name: Build WARP-Tunnel single-file portable EXE
 
 on:
   push:
-    branches: [main]
+    branches: [main, single-exe-rust]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -10,31 +10,65 @@ permissions:
   contents: write
 
 concurrency:
-  group: warp-tunnel-windows-${{ github.ref }}
+  group: warp-tunnel-single-exe-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   windows-x64:
     runs-on: windows-latest
     steps:
-      - name: Download the exact triggering commit
+      - name: Download exact source commit
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $commit = "${{ github.sha }}"
-          $url = "https://codeload.github.com/$env:GITHUB_REPOSITORY/zip/$commit"
-          Invoke-WebRequest -Uri $url -OutFile source.zip
+          Invoke-WebRequest "https://codeload.github.com/$env:GITHUB_REPOSITORY/zip/$commit" -OutFile source.zip
           Expand-Archive source.zip source -Force
           $sourceDir = Get-ChildItem source -Directory | Select-Object -First 1
-          if (-not $sourceDir) { throw "Source archive was empty for commit $commit" }
+          if (-not $sourceDir) { throw "Source archive was empty" }
           Get-ChildItem $sourceDir.FullName -Force | Copy-Item -Destination $PWD -Recurse -Force
-          "Building exact source commit: $commit" | Tee-Object -FilePath BUILD-COMMIT.txt
+          "Building exact source commit: $commit" | Set-Content BUILD-COMMIT.txt
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
           components: rustfmt
+
+      - name: Download and stage embedded Windows components
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          Invoke-WebRequest "https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-windows-x86_64.zip" -OutFile aether.zip
+          Invoke-WebRequest "https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-windows-x86_64.zip.sha256" -OutFile aether.zip.sha256
+          $expected = ((Get-Content aether.zip.sha256 -Raw).Trim() -split '\s+')[0].ToLower()
+          $actual = (Get-FileHash aether.zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "Aether archive SHA-256 mismatch" }
+          Expand-Archive aether.zip aether-extract -Force
+          $aether = Get-ChildItem aether-extract -Filter aether.exe -Recurse | Select-Object -First 1
+          if (-not $aether) { throw "Aether executable missing" }
+          Copy-Item $aether.FullName dist/aether.exe
+
+          Invoke-WebRequest "https://github.com/xjasonlyu/tun2socks/releases/download/v2.7.0/tun2socks-windows-amd64.zip" -OutFile tun2socks.zip
+          Expand-Archive tun2socks.zip tun2socks-extract -Force
+          $tun = Get-ChildItem tun2socks-extract -Recurse -File | Where-Object { $_.Name -in @("tun2socks-windows-amd64.exe", "tun2socks.exe") } | Select-Object -First 1
+          if (-not $tun) { throw "tun2socks Windows amd64 executable missing" }
+          Copy-Item $tun.FullName dist/tun2socks.exe
+
+          Invoke-WebRequest "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
+          $wintunHash = (Get-FileHash wintun.zip -Algorithm SHA256).Hash.ToLower()
+          if ($wintunHash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") { throw "Wintun archive SHA-256 mismatch" }
+          Expand-Archive wintun.zip wintun-extract -Force
+          $wintun = Get-ChildItem wintun-extract -Filter wintun.dll -Recurse | Where-Object { $_.FullName -match "amd64" } | Select-Object -First 1
+          if (-not $wintun) { throw "Wintun x64 DLL missing" }
+          Copy-Item $wintun.FullName dist/wintun.dll
+
+          foreach ($file in @("aether.exe", "tun2socks.exe", "wintun.dll")) {
+            if (-not (Test-Path "dist/$file")) { throw "Embedded resource missing: $file" }
+          }
+          Get-ChildItem dist -File | ForEach-Object { Write-Host "$($_.Name): $($_.Length) bytes" }
 
       - name: Format and verify Rust sources
         run: |
@@ -44,130 +78,36 @@ jobs:
       - name: Check Windows release target
         run: cargo check --release --target x86_64-pc-windows-msvc
 
-      - name: Build desktop client
+      - name: Build single-file portable application
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Download and stage tunnel engines
+      - name: Assemble and verify single EXE output
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          New-Item -ItemType Directory -Force -Path dist, third_party | Out-Null
+          New-Item -ItemType Directory -Force -Path output | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/warp-tunnel.exe output/WARP-Tunnel.exe
+          $exe = Get-Item output/WARP-Tunnel.exe
+          if ($exe.Length -lt 10000000) { throw "Single EXE is unexpectedly small; embedded payloads may be missing" }
+          Write-Host "Single-file EXE size: $($exe.Length) bytes"
+          Get-FileHash $exe.FullName -Algorithm SHA256
+          $sig = Get-AuthenticodeSignature $exe.FullName
+          Write-Host "Authenticode status: $($sig.Status)"
 
-          Write-Host "Downloading Aether core..."
-          Invoke-WebRequest "https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-windows-x86_64.zip" -OutFile aether.zip
-          Invoke-WebRequest "https://github.com/CluvexStudio/Aether/releases/download/v2.4.0/aether-windows-x86_64.zip.sha256" -OutFile aether.zip.sha256
-          $aetherExpected = ((Get-Content aether.zip.sha256 -Raw).Trim() -split '\s+')[0].ToLower()
-          $aetherActual = (Get-FileHash aether.zip -Algorithm SHA256).Hash.ToLower()
-          if ($aetherActual -ne $aetherExpected) { throw "Aether archive SHA-256 mismatch" }
-          Expand-Archive aether.zip aether-extract -Force
-          $aether = Get-ChildItem aether-extract -Filter aether.exe -Recurse | Select-Object -First 1
-          if (-not $aether) { throw "Aether archive did not contain aether.exe" }
-          Copy-Item $aether.FullName dist/aether.exe
-
-          Write-Host "Downloading tun2socks..."
-          Invoke-WebRequest "https://github.com/xjasonlyu/tun2socks/releases/download/v2.7.0/tun2socks-windows-amd64.zip" -OutFile tun2socks.zip
-          Expand-Archive tun2socks.zip tun2socks-extract -Force
-          $tun = Get-ChildItem tun2socks-extract -Recurse -File | Where-Object { $_.Name -in @("tun2socks-windows-amd64.exe", "tun2socks.exe") } | Select-Object -First 1
-          if (-not $tun) { throw "tun2socks archive did not contain the Windows amd64 executable" }
-          Copy-Item $tun.FullName dist/tun2socks.exe
-
-          Write-Host "Downloading Wintun runtime..."
-          Invoke-WebRequest "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip
-          $wintunHash = (Get-FileHash wintun.zip -Algorithm SHA256).Hash.ToLower()
-          if ($wintunHash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
-            throw "Wintun archive SHA-256 mismatch"
-          }
-          Expand-Archive wintun.zip wintun-extract -Force
-          $wintun = Get-ChildItem wintun-extract -Filter wintun.dll -Recurse | Where-Object { $_.FullName -match "amd64" } | Select-Object -First 1
-          if (-not $wintun) { throw "Wintun x64 DLL not found" }
-          Copy-Item $wintun.FullName dist/wintun.dll
-
-          Copy-Item target/x86_64-pc-windows-msvc/release/warp-tunnel.exe dist/WARP-Tunnel.exe
-          Copy-Item README.md dist/README.md
-          Copy-Item THIRD-PARTY-NOTICES.md dist/THIRD-PARTY-NOTICES.md
-          Copy-Item BUILD-COMMIT.txt dist/BUILD-COMMIT.txt
-          New-Item -ItemType Directory -Force -Path dist/licenses | Out-Null
-          Invoke-WebRequest "https://raw.githubusercontent.com/CluvexStudio/Aether/main/LICENSE" -OutFile dist/licenses/AETHER-LICENSE
-          Invoke-WebRequest "https://git.zx2c4.com/wintun/plain/prebuilt-binaries-license.txt" -OutFile dist/licenses/WINTUN-PREBUILT-BINARIES-LICENSE
-          Invoke-WebRequest "https://raw.githubusercontent.com/xjasonlyu/tun2socks/main/LICENSE" -OutFile dist/licenses/TUN2SOCKS-LICENSE
-
-          Get-ChildItem dist -Recurse -File | Get-FileHash -Algorithm SHA256 | ForEach-Object {
-            "$($_.Hash.ToLower())  $($_.Path.Substring((Get-Location).Path.Length + 1))"
-          } | Set-Content dist/SHA256SUMS.txt
-
-          if (-not (Test-Path dist/WARP-Tunnel.exe)) { throw "Main application executable is missing" }
-          if (-not (Test-Path dist/aether.exe)) { throw "Aether engine is missing" }
-          if (-not (Test-Path dist/tun2socks.exe)) { throw "tun2socks engine is missing" }
-          if (-not (Test-Path dist/wintun.dll)) { throw "Wintun runtime is missing" }
-
-      - name: Install Inno Setup
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          choco install innosetup --no-progress -y
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found at $iscc" }
-
-          @'
-          #define MyAppName "WARP-Tunnel"
-          #define MyAppVersion "0.2.0"
-          #define MyAppPublisher "WARP-Tunnel"
-          [Setup]
-          AppId={{A3E1C28D-9B65-4A4E-A7B1-7F1A0D3C6E92}
-          AppName={#MyAppName}
-          AppVersion={#MyAppVersion}
-          AppPublisher={#MyAppPublisher}
-          DefaultDirName={localappdata}\Programs\WARP-Tunnel
-          DefaultGroupName=WARP-Tunnel
-          DisableProgramGroupPage=yes
-          PrivilegesRequired=lowest
-          ArchitecturesAllowed=x64
-          ArchitecturesInstallIn64BitMode=x64
-          OutputDir=.
-          OutputBaseFilename=WARP-Tunnel-Setup
-          Compression=lzma2/ultra64
-          SolidCompression=yes
-          WizardStyle=modern
-          UninstallDisplayIcon={app}\WARP-Tunnel.exe
-          [Languages]
-          Name: "english"; MessagesFile: "compiler:Default.isl"
-          [Tasks]
-          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
-          [Files]
-          Source: "dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-          [Icons]
-          Name: "{autoprograms}\WARP-Tunnel"; Filename: "{app}\WARP-Tunnel.exe"
-          Name: "{autodesktop}\WARP-Tunnel"; Filename: "{app}\WARP-Tunnel.exe"; Tasks: desktopicon
-          [Run]
-          Filename: "{app}\WARP-Tunnel.exe"; Description: "Launch WARP-Tunnel"; Flags: postinstall nowait skipifsilent
-          '@ | Set-Content -Encoding UTF8 setup.iss
-
-          & $iscc setup.iss
-          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
-          if (-not (Test-Path WARP-Tunnel-Setup.exe)) { throw "Installer EXE was not produced" }
-          if ((Get-Item WARP-Tunnel-Setup.exe).Length -lt 5000000) { throw "Installer EXE is unexpectedly small" }
-
-      - name: Verify installer package
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $sig = Get-AuthenticodeSignature WARP-Tunnel-Setup.exe
-          Write-Host "Installer size: $((Get-Item WARP-Tunnel-Setup.exe).Length) bytes"
-          Get-FileHash WARP-Tunnel-Setup.exe -Algorithm SHA256
-
-      - name: Upload installer artifact
+      - name: Upload portable EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WARP-Tunnel-Setup-EXE
-          path: WARP-Tunnel-Setup.exe
+          name: WARP-Tunnel-Portable-Windows-x64
+          path: output/WARP-Tunnel.exe
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish direct EXE download
+      - name: Publish portable EXE release asset
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('nightly-{0}', github.run_number) }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('WARP-Tunnel build {0}', github.run_number) }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('portable-{0}', github.run_number) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('WARP-Tunnel portable build {0}', github.run_number) }}
           prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
           make_latest: false
-          files: WARP-Tunnel-Setup.exe
+          files: output/WARP-Tunnel.exe
