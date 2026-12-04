@@ -84,7 +84,6 @@ impl App {
                 if let Err(e) = platform::recover_tun_routes(&tun_marker) {
                     eprintln!("Startup TUN recovery warning: {e}");
                 }
-                let _ = fs::remove_file(&tun_marker);
             }
         }
 
@@ -141,9 +140,10 @@ impl App {
                 return;
             }
 
+            let core_protocol = if self.settings.protocol == "mim" { "masque" } else { self.settings.protocol.as_str() };
             let mut cmd = Command::new(&engine);
             cmd.current_dir(&root)
-                .env("AETHER_PROTOCOL", self.settings.protocol.as_str())
+                .env("AETHER_PROTOCOL", core_protocol)
                 .env("AETHER_SOCKS", self.settings.socks_address.as_str())
                 .env("AETHER_CONFIG", self.config_path.with_file_name("aether.toml"))
                 .env("AETHER_SCAN", self.settings.scan.as_str())
@@ -358,8 +358,13 @@ impl eframe::App for App {
                     egui::ComboBox::from_id_salt("noize")
                         .selected_text(&self.settings.noize)
                         .show_ui(ui, |ui| {
-                            for v in ["firewall", "gfw", "balanced", "aggressive", "light", "off"] {
-                                ui.selectable_value(&mut self.settings.noize, v.into(), v);
+                            let profiles: &[&str] = if self.settings.protocol == "wg" {
+                                &["balanced", "aggressive", "light", "off"]
+                            } else {
+                                &["firewall", "gfw", "off"]
+                            };
+                            for v in profiles {
+                                ui.selectable_value(&mut self.settings.noize, (*v).into(), *v);
                             }
                         });
                     ui.checkbox(&mut self.settings.fragment, "Fragment TLS ClientHello (H2)");
