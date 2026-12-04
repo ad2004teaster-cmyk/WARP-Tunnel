@@ -97,7 +97,7 @@ The release workflow downloads and stages the official runtime binaries. Buildin
 - [Wintun](https://www.wintun.net/) — WireGuard project's virtual network adapter runtime. Its license is included in the release ZIP.
 - [Reference architecture: ShiTmoZ/A](https://github.com/ShiTmoZ/A) — used to understand the dual-routing concept; no source files or proprietary artwork are copied.
 
-WARP-Tunnel is marked AGPL-3.0-only. Review all bundled third-party licenses before redistributing the application. The corresponding source and license obligations of Aether and tun2socks continue to apply to bundled distributions.
+WARP-Tunnel is marked AGPL-3.0-only. Review all bundled third-party licenses before redistributing the application. The corresponding source and license obligations of Aether and tun2socks continue to apply to bundled distributions. Wintun's prebuilt DLL has its own separate distribution terms; the official prebuilt-binaries license is included in the ZIP.
 
 ## Project status
 
