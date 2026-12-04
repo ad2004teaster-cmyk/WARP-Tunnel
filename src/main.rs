@@ -81,8 +81,8 @@ impl App {
         let root = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("WARP-Tunnel");
         let _ = fs::create_dir_all(&root);
         let config_path = root.join("settings.toml");
-        let mut settings = fs::read_to_string(&config_path).ok()
-            .and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+        let mut settings: Settings = fs::read_to_string(&config_path).ok()
+            .and_then(|s| toml::from_str::<Settings>(&s).ok()).unwrap_or_default();
         // WARP+Tunnel is a device-wide IPv4 TUN client; ignore legacy proxy settings.
         settings.route_mode = "tun".into();
         settings.ip_version = "4".into();
