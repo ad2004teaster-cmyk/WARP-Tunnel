@@ -22,6 +22,7 @@ struct ProxySnapshot {
     proxy_override: Option<String>,
     auto_config_url: Option<String>,
     managed_proxy_server: String,
+    managed_proxy_override: String,
 }
 
 #[derive(Debug, Clone)]
@@ -32,7 +33,7 @@ struct PhysicalRoute {
 }
 
 fn is_loopback_socket(value: &str) -> bool {
-    value.parse::<std::net::SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false)
+    value.parse::<std::net::SocketAddr>().map(|a| a.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap_or(false)
 }
 
 pub fn is_admin() -> bool {
@@ -56,6 +57,7 @@ pub fn enable_proxy(http_address: &str, backup_path: &Path) -> Result<(), String
             proxy_override: key.get_value("ProxyOverride").ok(),
             auto_config_url: key.get_value("AutoConfigURL").ok(),
             managed_proxy_server: format!("http={http_address};https={http_address}"),
+            managed_proxy_override: "localhost;127.*;192.168.*;<local>".into(),
         };
         let json = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
         fs::write(backup_path, json).map_err(|e| format!("Could not save proxy backup: {e}"))?;
@@ -79,8 +81,12 @@ pub fn restore_proxy(backup_path: &Path) -> Result<(), String> {
     let key = hkcu.open_subkey_with_flags(INTERNET_SETTINGS, winreg::enums::KEY_READ | winreg::enums::KEY_WRITE)
         .map_err(|e| format!("Cannot open Windows Internet Settings for restore: {e}"))?;
     let current_server: Option<String> = key.get_value("ProxyServer").ok();
+    let current_override: Option<String> = key.get_value("ProxyOverride").ok();
+    let current_auto_config: Option<String> = key.get_value("AutoConfigURL").ok();
     let current_enabled: Option<u32> = key.get_value("ProxyEnable").ok();
-    if current_server.as_deref() != Some(snapshot.managed_proxy_server.as_str()) || current_enabled != Some(1) {
+    if current_server.as_deref() != Some(snapshot.managed_proxy_server.as_str()) ||
+       current_override.as_deref() != Some(snapshot.managed_proxy_override.as_str()) ||
+       current_auto_config != snapshot.auto_config_url || current_enabled != Some(1) {
         fs::remove_file(backup_path).map_err(|e| format!("Proxy settings were changed outside WARP-Tunnel; backup cleanup failed: {e}"))?;
         return Err("Windows proxy settings changed while WARP-Tunnel was connected. They were left untouched rather than overwritten.".into());
     }
