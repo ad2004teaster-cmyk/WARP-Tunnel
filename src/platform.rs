@@ -203,7 +203,7 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
     let proxy_uri = format!("socks5://{socks_address}");
     let mut child = Command::new(executable)
         .args([
-            "--device", "wintun",
+            "--device", "tun://wintun",
             "--proxy", proxy_uri.as_str(),
             "--interface", physical.interface_name.as_str(),
             "--loglevel", "warn",
