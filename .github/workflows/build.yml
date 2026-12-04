@@ -25,6 +25,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/warp-tunnel.exe dist/
           Copy-Item README.md dist/
+          New-Item -ItemType Directory -Force -Path dist/scripts | Out-Null
+          Copy-Item scripts/install-aether.ps1 dist/scripts/
           Compress-Archive -Path dist/* -DestinationPath WARP-Tunnel-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
