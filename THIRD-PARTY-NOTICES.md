@@ -2,8 +2,8 @@
 
 WARP-Tunnel stages upstream binaries in its Windows release. They are not authored by this repository.
 
-- **Aether** — https://github.com/CluvexStudio/Aether — AGPL-3.0-only. The upstream license text is distributed in `licenses/AETHER-LICENSE`.
-- **tun2socks** — https://github.com/xjasonlyu/tun2socks — see the upstream license text distributed in `licenses/TUN2SOCKS-LICENSE`.
-- **Wintun** — https://www.wintun.net/ and https://github.com/WireGuard/wintun — see the upstream license text distributed in `licenses/WINTUN-LICENSE`.
+- **Aether v2.4.0** — https://github.com/CluvexStudio/Aether — AGPL-3.0-only. The upstream license text is distributed in `licenses/AETHER-LICENSE`. Corresponding source: https://github.com/CluvexStudio/Aether/tree/v2.4.0
+- **tun2socks v2.7.0** — https://github.com/xjasonlyu/tun2socks — MIT license text is distributed in `licenses/TUN2SOCKS-LICENSE`.
+- **Wintun 0.14.1 prebuilt DLL** — https://www.wintun.net/ — the prebuilt-binaries license is distributed in `licenses/WINTUN-PREBUILT-BINARIES-LICENSE`. The Wintun DLL is kept unmodified and used by tun2socks through its supported interface. It is not the GPL-licensed Wintun source tree.
 
-The exact upstream versions are the versions downloaded by the corresponding GitHub Actions run. Review the included SHA-256 manifest and license texts for each release before redistribution. Trademarks and product names remain with their respective owners.
+The build workflow pins these component versions and records SHA-256 hashes for the files in each release ZIP. Review the included license texts and upstream terms before redistributing. WARP-Tunnel is not affiliated with or endorsed by Cloudflare, WireGuard, Wintun, CluvexStudio or the maintainers of tun2socks. Trademarks and product names remain with their respective owners.
