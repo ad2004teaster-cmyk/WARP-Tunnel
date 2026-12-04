@@ -53,6 +53,7 @@ struct App {
     engine: Option<Child>,
     tun: Option<Child>,
     tun_ready: bool,
+    active_peer: Option<String>,
     proxy_backup: PathBuf,
     tun_marker: PathBuf,
     config_path: PathBuf,
@@ -89,7 +90,7 @@ impl App {
 
         Self {
             settings, state: State::Disconnected, engine: None, tun: None,
-            tun_ready: false, proxy_backup, tun_marker, config_path, tx, rx,
+            tun_ready: false, active_peer: None, proxy_backup, tun_marker, config_path, tx, rx,
             logs: vec![
                 "WARP-Tunnel — Cloudflare WARP / MASQUE client".into(),
                 "Engine: Aether · Transport: MASQUE over HTTP/2".into(),
@@ -130,6 +131,11 @@ impl App {
                 self.error = Some("True TUN requires Administrator privileges. Restart WARP-Tunnel as Administrator, or select System Proxy.".into());
                 return;
             }
+            if self.settings.route_mode == "tun" && self.settings.ip_version != "v4" {
+                self.error = Some("This TUN build currently routes IPv4 only. Select IPv4 for the engine to avoid an IPv6 gateway routing loop.".into());
+                return;
+            }
+            self.active_peer = None;
 
             let root = std::env::current_exe().ok()
                 .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -216,7 +222,10 @@ impl App {
     }
 
     fn poll(&mut self) {
-        while let Ok(line) = self.rx.try_recv() { self.log(line); }
+        while let Ok(line) = self.rx.try_recv() {
+            if let Some(peer) = parse_peer_ip(&line) { self.active_peer = Some(peer); }
+            self.log(line);
+        }
 
         let exited = match self.engine.as_mut() {
             Some(p) => match p.try_wait() {
@@ -250,7 +259,7 @@ impl App {
                         let exe = std::env::current_exe().ok()
                             .and_then(|p| p.parent().map(|d| d.join("tun2socks.exe")))
                             .unwrap_or_else(|| PathBuf::from("tun2socks.exe"));
-                        platform::start_tun(&exe, &self.settings.socks_address, &self.tun_marker)
+                        platform::start_tun(&exe, &self.settings.socks_address, &self.tun_marker, self.active_peer.as_deref())
                             .map(|child| { self.tun = Some(child); self.tun_ready = true; })
                     };
                     match result {
@@ -272,6 +281,28 @@ impl App {
             }
         }
     }
+}
+
+fn parse_peer_ip(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if !(lower.contains("selected masque gateway") ||
+         lower.contains("forced peer") ||
+         lower.contains("using cloudflare edge") ||
+         lower.contains("selected wireguard") ||
+         lower.contains("masque transport")) {
+        return None;
+    }
+    for token in line.split_whitespace() {
+        let candidate = token.split('=').last()?.trim_matches(|c: char| {
+            !(c.is_ascii_alphanumeric() || c == '.' || c == ':' || c == '[' || c == ']')
+        });
+        let candidate = candidate.trim_start_matches('[').trim_end_matches(']');
+        let host = candidate.rsplit_once(':').map(|(host, _)| host).unwrap_or(candidate);
+        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            return Some(ip.to_string());
+        }
+    }
+    None
 }
 
 fn probe(addr: &str) -> bool {
