@@ -76,6 +76,17 @@ pub fn is_admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }
 
+pub fn launch_elevated() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate application: {e}"))?;
+    let escaped = exe.to_string_lossy().replace("'", "''");
+    let script = format!("Start-Process -FilePath '{}' -ArgumentList '--auto-connect' -Verb RunAs", escaped);
+    let status = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script.as_str()])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status().map_err(|e| format!("Could not request Windows elevation: {e}"))?;
+    if status.success() { Ok(()) } else { Err("Elevation was cancelled or Windows refused the UAC request.".into()) }
+}
+
 pub fn enable_proxy(http_address: &str, backup_path: &Path) -> Result<(), String> {
     if !is_loopback_socket(http_address) {
         return Err("Windows system proxy must point to a loopback address.".into());
