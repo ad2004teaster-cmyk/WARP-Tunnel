@@ -144,6 +144,16 @@ impl App {
 
         #[cfg(windows)]
         {
+            if self.engine_marker.exists() {
+                if let Err(e) = platform::recover_engine_process(&self.engine_marker) {
+                    self.error = Some(format!("A previous Aether process could not be recovered: {e}"));
+                    return;
+                }
+            }
+            if self.settings.route_mode == "tun" && self.tun_marker.exists() {
+                self.error = Some("A previous TUN recovery is still pending. Restart WARP-Tunnel as Administrator before enabling True TUN.".into());
+                return;
+            }
             if self.settings.route_mode == "tun" && !platform::is_admin() {
                 self.error = Some("True TUN requires Administrator privileges. Restart WARP-Tunnel as Administrator, or select System Proxy.".into());
                 return;
