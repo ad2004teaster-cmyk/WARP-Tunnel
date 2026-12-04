@@ -35,7 +35,7 @@ impl Default for Settings {
             protocol: "masque".into(),
             transport: "h2".into(),
             scan: "balanced".into(),
-            ip_version: "v4".into(),
+            ip_version: "4".into(),
             noize: "firewall".into(),
             route_mode: "tun".into(),
             socks_address: "127.0.0.1:1819".into(),
@@ -148,7 +148,7 @@ impl App {
                 self.error = Some("True TUN requires Administrator privileges. Restart WARP-Tunnel as Administrator, or select System Proxy.".into());
                 return;
             }
-            if self.settings.route_mode == "tun" && self.settings.ip_version != "v4" {
+            if self.settings.route_mode == "tun" && self.settings.ip_version != "4" {
                 self.error = Some("This TUN build currently routes IPv4 only. Select IPv4 for the engine to avoid an IPv6 gateway routing loop.".into());
                 return;
             }
@@ -461,7 +461,7 @@ impl eframe::App for App {
                     egui::ComboBox::from_id_salt("ip")
                         .selected_text(&self.settings.ip_version)
                         .show_ui(ui, |ui| {
-                            for (v, label) in [("v4", "IPv4"), ("v6", "IPv6"), ("both", "Dual stack")] {
+                            for (v, label) in [("4", "IPv4"), ("6", "IPv6"), ("dual", "Dual stack")] {
                                 ui.selectable_value(&mut self.settings.ip_version, v.into(), label);
                             }
                         });
