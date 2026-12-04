@@ -254,7 +254,10 @@ impl App {
 
     fn poll(&mut self) {
         while let Ok(line) = self.rx.try_recv() {
-            if let Some(peer) = parse_peer_ip(&line) { self.active_peer = Some(peer); }
+            let active_protocol = self.active_settings.as_ref()
+                .map(|settings| settings.protocol.as_str())
+                .unwrap_or(self.settings.protocol.as_str());
+            if let Some(peer) = parse_peer_ip(&line, active_protocol) { self.active_peer = Some(peer); }
             self.log(line);
         }
 
@@ -349,15 +352,17 @@ impl App {
     }
 }
 
-fn parse_peer_ip(line: &str) -> Option<String> {
+fn parse_peer_ip(line: &str, protocol: &str) -> Option<String> {
     let lower = line.to_ascii_lowercase();
-    if !(lower.contains("selected masque gateway") ||
-         lower.contains("forced peer") ||
-         lower.contains("using cloudflare edge") ||
-         lower.contains("selected wireguard") ||
-         lower.contains("masque transport")) {
-        return None;
-    }
+    let is_relevant = if protocol == "wg" {
+        lower.contains("selected wireguard") || lower.contains("wireguard endpoint")
+    } else {
+        // In nested modes, only the outer MASQUE peer must bypass the TUN.
+        // The inner WireGuard/MASQUE peer must remain inside the outer tunnel.
+        lower.contains("selected masque gateway") || lower.contains("outer masque peer")
+    };
+    if !is_relevant { return None; }
+
     for token in line.split_whitespace() {
         let candidate = token.split('=').last()?.trim_matches(|c: char| {
             !(c.is_ascii_alphanumeric() || c == '.' || c == ':' || c == '[' || c == ']')
@@ -370,7 +375,6 @@ fn parse_peer_ip(line: &str) -> Option<String> {
     }
     None
 }
-
 fn is_loopback_socket(addr: &str) -> bool {
     addr.parse::<std::net::SocketAddr>().map(|a| a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).unwrap_or(false)
 }
