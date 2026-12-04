@@ -13,7 +13,7 @@ const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Inte
 const TUN_NAME: &str = "wintun";
 const TUN_ADDRESS: &str = "10.0.85.2";
 const TUN_MASK: &str = "255.255.255.0";
-const TUN_GATEWAY: &str = "10.0.85.1";
+const TUN_GATEWAY: &str = "10.0.85.2";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ProxySnapshot {
@@ -242,10 +242,10 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
             add_managed_route(&mut journal, marker, peer, "255.255.255.255", &physical.gateway.to_string(), physical.if_index)?;
         }
 
-        // Split default route: the physical default remains intact while IPv4
-        // Internet traffic is captured by the Wintun interface.
-        add_managed_route(&mut journal, marker, "0.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
-        add_managed_route(&mut journal, marker, "128.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
+        // The Wintun address is the next hop for the default IPv4 route.
+        // More-specific Cloudflare peer routes above keep Aether's outer tunnel
+        // on the physical adapter and prevent a routing loop.
+        add_managed_route(&mut journal, marker, "0.0.0.0", "0.0.0.0", TUN_GATEWAY, tun_index)?;
 
         run_checked("netsh", &[
             "interface", "ipv4", "set", "dnsservers",
