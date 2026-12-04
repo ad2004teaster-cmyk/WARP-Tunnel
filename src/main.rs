@@ -93,18 +93,6 @@ impl App {
         let engine_marker = root.join("engine-active.marker");
         let proxy_backup = root.join("proxy-backup.json");
         let tun_marker = root.join("tun-active.marker");
-        if runtime_error.is_none() {
-            for (name, payload) in [
-                ("aether.exe", include_bytes!("../dist/aether.exe").as_slice()),
-                ("tun2socks.exe", include_bytes!("../dist/tun2socks.exe").as_slice()),
-                ("wintun.dll", include_bytes!("../dist/wintun.dll").as_slice()),
-            ] {
-                if let Err(e) = fs::write(root.join(name), payload) {
-                    runtime_error = Some(format!("Cannot unpack embedded component {name}: {e}"));
-                    break;
-                }
-            }
-        }
         // Recover an interrupted session before replacing any executable payloads.
         #[cfg(windows)]
         {
@@ -116,6 +104,18 @@ impl App {
             if tun_marker.exists() {
                 if let Err(e) = platform::recover_tun_routes(&tun_marker) {
                     runtime_error = Some(format!("Startup TUN recovery warning: {e}"));
+                }
+            }
+        }
+        if runtime_error.is_none() {
+            for (name, payload) in [
+                ("aether.exe", include_bytes!("../dist/aether.exe").as_slice()),
+                ("tun2socks.exe", include_bytes!("../dist/tun2socks.exe").as_slice()),
+                ("wintun.dll", include_bytes!("../dist/wintun.dll").as_slice()),
+            ] {
+                if let Err(e) = fs::write(root.join(name), payload) {
+                    runtime_error = Some(format!("Cannot unpack embedded component {name}: {e}"));
+                    break;
                 }
             }
         }
