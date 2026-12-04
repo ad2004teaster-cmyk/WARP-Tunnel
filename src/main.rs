@@ -81,8 +81,11 @@ impl App {
         let root = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("WARP-Tunnel");
         let _ = fs::create_dir_all(&root);
         let config_path = root.join("settings.toml");
-        let settings = fs::read_to_string(&config_path).ok()
+        let mut settings = fs::read_to_string(&config_path).ok()
             .and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+        // WARP+Tunnel is a device-wide IPv4 TUN client; ignore legacy proxy settings.
+        settings.route_mode = "tun".into();
+        settings.ip_version = "4".into();
         let engine_marker = root.join("engine-active.marker");
         let proxy_backup = root.join("proxy-backup.json");
         let tun_marker = root.join("tun-active.marker");
@@ -92,11 +95,6 @@ impl App {
             if engine_marker.exists() {
                 if let Err(e) = platform::recover_engine_process(&engine_marker) {
                     eprintln!("Startup engine recovery warning: {e}");
-                }
-            }
-            if proxy_backup.exists() {
-                if let Err(e) = platform::restore_proxy(&proxy_backup) {
-                    eprintln!("Startup proxy recovery warning: {e}");
                 }
             }
             if tun_marker.exists() {
@@ -157,15 +155,11 @@ impl App {
                     return;
                 }
             }
-            if self.proxy_backup.exists() {
-                self.error = Some("A previous Windows proxy restore is still pending. Restart WARP-Tunnel as the same Windows user and restore the saved settings before reconnecting.".into());
-                return;
-            }
             if self.tun_marker.exists() {
                 self.error = Some("A previous TUN recovery is still pending. Restart WARP-Tunnel as Administrator to restore the Windows routes before reconnecting.".into());
                 return;
             }
-            if self.settings.route_mode == "tun" && !platform::is_admin() {
+            if !platform::is_admin() {
                 match platform::launch_elevated() {
                     Ok(()) => std::process::exit(0),
                     Err(e) => {
@@ -257,13 +251,6 @@ impl App {
         let active = self.active_settings.take().unwrap_or_else(|| self.settings.clone());
         #[cfg(windows)]
         {
-            if active.route_mode == "system-proxy" {
-                if let Err(e) = platform::restore_proxy(&self.proxy_backup) {
-                    self.log(format!("[RESTORE-WARN] {e}"));
-                } else {
-                    self.log("[PROXY] Previous Windows proxy settings restored.");
-                }
-            }
             if self.tun_ready {
                 if let Err(e) = platform::stop_tun(&mut self.tun, &self.tun_marker) {
                     self.log(format!("[TUN-RESTORE-WARN] {e}"));
@@ -355,34 +342,26 @@ impl App {
             if self.proxy_ready {
                 #[cfg(windows)]
                 {
-                    let result = if active.route_mode == "system-proxy" {
-                        platform::enable_proxy(&active.http_address, &self.proxy_backup)
-                    } else {
-                        let exe = std::env::current_exe().ok()
-                            .and_then(|p| p.parent().map(|d| d.join("tun2socks.exe")))
-                            .unwrap_or_else(|| PathBuf::from("tun2socks.exe"));
-                        platform::start_tun(&exe, &active.socks_address, &self.tun_marker, self.active_peer.as_deref())
-                            .map(|mut child| {
-                                if let Some(out) = child.stdout.take() {
-                                    let tx = self.tx.clone();
-                                    thread::spawn(move || forward(out, tx, "TUN"));
-                                }
-                                if let Some(err) = child.stderr.take() {
-                                    let tx = self.tx.clone();
-                                    thread::spawn(move || forward(err, tx, "TUN-ERR"));
-                                }
-                                self.tun = Some(child);
-                                self.tun_ready = true;
-                            })
-                    };
+                    let exe = std::env::current_exe().ok()
+                        .and_then(|p| p.parent().map(|d| d.join("tun2socks.exe")))
+                        .unwrap_or_else(|| PathBuf::from("tun2socks.exe"));
+                    let result = platform::start_tun(&exe, &active.socks_address, &self.tun_marker, self.active_peer.as_deref())
+                        .map(|mut child| {
+                            if let Some(out) = child.stdout.take() {
+                                let tx = self.tx.clone();
+                                thread::spawn(move || forward(out, tx, "TUN"));
+                            }
+                            if let Some(err) = child.stderr.take() {
+                                let tx = self.tx.clone();
+                                thread::spawn(move || forward(err, tx, "TUN-ERR"));
+                            }
+                            self.tun = Some(child);
+                            self.tun_ready = true;
+                        });
                     match result {
                         Ok(()) => {
                             self.state = State::Connected;
-                            self.log(if active.route_mode == "tun" {
-                                "[TUN] IPv4 traffic routed through Wintun → Aether."
-                            } else {
-                                "[PROXY] Windows Internet Settings proxy enabled."
-                            });
+                            self.log("[TUN] Device IPv4 default route is active through Wintun → Aether.");
                         }
                         Err(e) => {
                             self.error = Some(e.clone());
@@ -526,7 +505,7 @@ impl eframe::App for App {
   });
   egui::SidePanel::left("nav").resizable(false).exact_width(76.0).show(ctx,|ui|{
    ui.add_space(24.0);
-   for (g,l) in [("⌂","Home"),("▤","Profiles"),("⌁","Proxy"),("⚙","Settings")] {
+   for (g,l) in [("⌂","Home"),("▤","Profiles"),("⌁","Tunnel"),("⚙","Settings")] {
     egui::Frame::new().fill(if l=="Home"{egui::Color32::from_rgb(255,238,226)}else{egui::Color32::TRANSPARENT})
      .corner_radius(10).inner_margin(egui::Margin::symmetric(8,10)).show(ui,|ui|{
       ui.vertical_centered(|ui|{ui.label(egui::RichText::new(g).size(22.0).color(if l=="Home"{accent}else{muted}));ui.label(egui::RichText::new(l).size(10.0).color(muted));});
@@ -555,7 +534,7 @@ impl eframe::App for App {
       });
       ui.vertical(|ui|{
        ui.add_space(22.0);ui.label(egui::RichText::new("Protocol").size(11.0).color(muted));ui.label(egui::RichText::new(self.settings.protocol.to_uppercase()).strong());
-       ui.add_space(12.0);ui.label(egui::RichText::new("IP version").size(11.0).color(muted));ui.label(if self.settings.route_mode=="tun"{"IPv4"}else{"System proxy"});
+       ui.add_space(12.0);ui.label(egui::RichText::new("IP version").size(11.0).color(muted));ui.label("IPv4 · Full-device TUN");
        ui.add_space(12.0);ui.label(egui::RichText::new("Duration").size(11.0).color(muted));let n=self.connect_started.map(|t|t.elapsed().as_secs()).unwrap_or(0);ui.label(format!("{:02}:{:02}:{:02}",n/3600,(n/60)%60,n%60));
        ui.add_space(16.0);ui.label(egui::RichText::new("Selected profile").size(11.0).color(muted));ui.label(egui::RichText::new("WARP+Tunnel").strong());
       });
@@ -563,20 +542,17 @@ impl eframe::App for App {
      ui.separator();
      egui::CollapsingHeader::new("Connection details · Advanced").default_open(false).show(ui,|ui|{
       ui.label("Gateway / peer");ui.monospace(self.active_peer.as_deref().unwrap_or("Not selected"));
-      ui.radio_value(&mut self.settings.route_mode,"tun".into(),"True TUN · Wintun");
-      ui.radio_value(&mut self.settings.route_mode,"system-proxy".into(),"Windows System Proxy");
+      ui.label("Routing: full-device IPv4 TUN");
      });
     });
     card.show(&mut c[1],|ui|{
      ui.set_min_height(310.0);ui.heading("Connection options");ui.add_space(12.0);
-     ui.horizontal(|ui|{ui.label(egui::RichText::new("▣").size(20.0).color(accent));ui.vertical(|ui|{ui.label(egui::RichText::new("TUN").strong());ui.label(egui::RichText::new("Capture device traffic").size(11.0).color(muted));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{let mut on=self.settings.route_mode=="tun";if ui.checkbox(&mut on,"").changed(){self.settings.route_mode=if on{"tun".into()}else{"system-proxy".into()};}});});
+     ui.horizontal(|ui|{ui.label(egui::RichText::new("▣").size(20.0).color(accent));ui.vertical(|ui|{ui.label(egui::RichText::new("WARP+Tunnel").strong());ui.label(egui::RichText::new("Full-device IPv4 traffic through the encrypted tunnel").size(11.0).color(muted));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.colored_label(egui::Color32::from_rgb(28,145,91),"DEFAULT MODE");});});
      ui.separator();
-     ui.horizontal(|ui|{ui.label(egui::RichText::new("▣").size(20.0).color(accent));ui.vertical(|ui|{ui.label(egui::RichText::new("System proxy").strong());ui.label(egui::RichText::new("Use local HTTP proxy for Windows apps").size(11.0).color(muted));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{let mut on=self.settings.route_mode=="system-proxy";if ui.checkbox(&mut on,"").changed(){self.settings.route_mode=if on{"system-proxy".into()}else{"tun".into()};}});});
-     ui.separator();
-     ui.horizontal(|ui|{ui.label(egui::RichText::new("⛓").size(20.0).color(accent));ui.vertical(|ui|{ui.label(egui::RichText::new("Chain proxy").strong());ui.label(egui::RichText::new("Optional upstream proxy").size(11.0).color(muted));});ui.label(egui::RichText::new("Coming soon").size(10.0).color(muted));});
-     ui.add_space(12.0);ui.horizontal(|ui|{ui.label(egui::RichText::new("Local proxies").strong());ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.link("Manage ›").clicked(){self.show_about=true;}});});
-     ui.horizontal(|ui|{ui.label("HTTP");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.monospace(&self.settings.http_address);});});
-     ui.horizontal(|ui|{ui.label("SOCKS5");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.monospace(&self.settings.socks_address);});});
+     ui.label(egui::RichText::new("Tunnel engine").strong());
+     ui.horizontal(|ui|{ui.label("Engine");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.monospace("Aether");});});
+     ui.horizontal(|ui|{ui.label("Interface");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.monospace("Wintun · IPv4");});});
+     ui.horizontal(|ui|{ui.label("Coverage");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.monospace("Device-wide");});});
     });
    });
    ui.add_space(12.0);
@@ -592,7 +568,7 @@ impl eframe::App for App {
      c[1].label("Transport");egui::ComboBox::from_id_salt("transport").selected_text(&self.settings.transport).show_ui(&mut c[1],|ui|{ui.selectable_value(&mut self.settings.transport,"h2".into(),"HTTP/2");ui.selectable_value(&mut self.settings.transport,"h3".into(),"HTTP/3");});
      c[2].label("Gateway scan");egui::ComboBox::from_id_salt("scan").selected_text(&self.settings.scan).show_ui(&mut c[2],|ui|{for x in["turbo","balanced","thorough","stealth","ironclad"]{ui.selectable_value(&mut self.settings.scan,x.into(),x);}});
     });
-    ui.horizontal(|ui|{ui.checkbox(&mut self.settings.fragment,"TLS fragmentation");ui.checkbox(&mut self.settings.quick_reconnect,"Quick reconnect");ui.label("IP");egui::ComboBox::from_id_salt("ip").selected_text(&self.settings.ip_version).show_ui(ui,|ui|{for(v,l)in[("4","IPv4"),("6","IPv6"),("dual","Dual")]{ui.selectable_value(&mut self.settings.ip_version,v.into(),l);}});});
+    ui.horizontal(|ui|{ui.checkbox(&mut self.settings.fragment,"TLS fragmentation");ui.checkbox(&mut self.settings.quick_reconnect,"Quick reconnect");ui.label("IP: IPv4 only");});
    });
   });
   if self.show_about{egui::Window::new("WARP-Tunnel · Diagnostics").open(&mut self.show_about).resizable(true).show(ctx,|ui|{ui.heading("WARP-Tunnel");ui.label("Cloudflare WARP client using Aether.");ui.hyperlink_to("Project source","https://github.com/ad2004teaster-cmyk/WARP-Tunnel");ui.separator();if ui.button("Copy diagnostics").clicked(){ctx.copy_text(self.logs.join("\n"));}egui::ScrollArea::vertical().max_height(300.0).show(ui,|ui|{for l in &self.logs{ui.monospace(l);}});});}
