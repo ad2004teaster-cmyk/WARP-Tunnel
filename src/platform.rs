@@ -30,6 +30,10 @@ struct PhysicalRoute {
     interface_name: String,
 }
 
+fn is_loopback_socket(value: &str) -> bool {
+    value.parse::<std::net::SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false)
+}
+
 pub fn is_admin() -> bool {
     Command::new("net").arg("session")
         .stdout(Stdio::null()).stderr(Stdio::null())
@@ -37,6 +41,9 @@ pub fn is_admin() -> bool {
 }
 
 pub fn enable_proxy(http_address: &str, backup_path: &Path) -> Result<(), String> {
+    if !is_loopback_socket(http_address) {
+        return Err("Windows system proxy must point to a loopback address.".into());
+    }
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = hkcu.open_subkey_with_flags(INTERNET_SETTINGS, winreg::enums::KEY_READ | winreg::enums::KEY_WRITE)
         .map_err(|e| format!("Cannot open Windows Internet Settings: {e}"))?;
@@ -148,8 +155,11 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
         tun_pid: child.id(),
         tun_executable: executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf()).to_string_lossy().to_string(),
     };
-    fs::write(marker, serde_json::to_vec(&journal).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("Could not write initial TUN recovery journal: {e}"))?;
+    let journal_bytes = serde_json::to_vec(&journal).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::write(marker, journal_bytes) {
+        kill_process_tree(&mut child);
+        return Err(format!("Could not write initial TUN recovery journal: {e}"));
+    }
 
     let result = (|| {
         let tun_index = wait_for_tun_adapter()?;
