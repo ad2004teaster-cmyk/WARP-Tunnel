@@ -71,6 +71,7 @@ struct App {
     proxy_backup: PathBuf,
     tun_marker: PathBuf,
     config_path: PathBuf,
+    runtime_dir: PathBuf,
     tx: Sender<String>,
     rx: Receiver<String>,
     logs: Vec<String>,
@@ -82,11 +83,25 @@ struct App {
 impl App {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let root = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("WARP-Tunnel");
-        let _ = fs::create_dir_all(&root);
-        let config_path = root.join("settings.toml");
-        let mut settings: Settings = fs::read_to_string(&config_path).ok()
-            .and_then(|s| toml::from_str::<Settings>(&s).ok()).unwrap_or_default();
+        // Engine payloads are embedded in this executable and staged only in the OS temp area.
+        // User settings remain memory-only.
+        let root = std::env::temp_dir().join("WARP-Tunnel-runtime");
+        let mut runtime_error = fs::create_dir_all(&root)
+            .err().map(|e| format!("Cannot prepare temporary runtime directory: {e}"));
+        if runtime_error.is_none() {
+            for (name, payload) in [
+                ("aether.exe", include_bytes!("../dist/aether.exe").as_slice()),
+                ("tun2socks.exe", include_bytes!("../dist/tun2socks.exe").as_slice()),
+                ("wintun.dll", include_bytes!("../dist/wintun.dll").as_slice()),
+            ] {
+                if let Err(e) = fs::write(root.join(name), payload) {
+                    runtime_error = Some(format!("Cannot unpack embedded component {name}: {e}"));
+                    break;
+                }
+            }
+        }
+        let config_path = root.join("aether.toml");
+        let settings: Settings = Settings::default();
         // WARP+Tunnel is a device-wide IPv4 TUN client; ignore legacy proxy settings.
         settings.route_mode = "tun".into();
         settings.ip_version = "4".into();
@@ -110,25 +125,21 @@ impl App {
 
         Self {
             settings, state: State::Disconnected, engine: None, tun: None,
-            tun_ready: false, active_peer: None, active_settings: None, connect_started: None, probe_pending: false, proxy_ready: false, next_probe_at: None, probe_generation: 0, engine_marker, proxy_backup, tun_marker, config_path, tx, rx,
+            tun_ready: false, active_peer: None, active_settings: None, connect_started: None, probe_pending: false, proxy_ready: false, next_probe_at: None, probe_generation: 0, engine_marker, proxy_backup, tun_marker, config_path, runtime_dir: root, tx, rx,
             logs: vec![
                 "WARP-Tunnel — Cloudflare WARP / MASQUE client".into(),
                 "Engine: Aether · Transport: MASQUE over HTTP/2".into(),
                 "Choose a routing mode and press Connect.".into(),
             ],
-            error: None,
+            error: runtime_error,
             show_about: false,
             auto_connect: std::env::args().any(|arg| arg == "--auto-connect"),
         }
     }
 
     fn save(&mut self) {
-        match toml::to_string_pretty(&self.settings) {
-            Ok(data) => if let Err(e) = fs::write(&self.config_path, data) {
-                self.error = Some(format!("Settings could not be saved: {e}"));
-            },
-            Err(e) => self.error = Some(format!("Settings serialization failed: {e}")),
-        }
+        // No persistent settings file: configuration is intentionally memory-only.
+        self.log("Settings are kept in memory and will reset when the application closes.");
     }
 
     fn log(&mut self, line: impl Into<String>) {
@@ -178,9 +189,7 @@ impl App {
             }
             self.active_peer = None;
 
-            let root = std::env::current_exe().ok()
-                .and_then(|p| p.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| PathBuf::from("."));
+            let root = self.runtime_dir.clone();
             let engine = root.join("aether.exe");
             if !engine.is_file() {
                 self.error = Some(format!("Aether core is missing: {}. Use the bundled Windows release ZIP and keep the engine files beside WARP-Tunnel.exe.", engine.display()));
@@ -348,9 +357,7 @@ impl App {
             if self.proxy_ready {
                 #[cfg(windows)]
                 {
-                    let exe = std::env::current_exe().ok()
-                        .and_then(|p| p.parent().map(|d| d.join("tun2socks.exe")))
-                        .unwrap_or_else(|| PathBuf::from("tun2socks.exe"));
+                    let exe = self.runtime_dir.join("tun2socks.exe");
                     let result = platform::start_tun(&exe, &active.socks_address, &self.tun_marker, self.active_peer.as_deref())
                         .map(|mut child| {
                             if let Some(out) = child.stdout.take() {
@@ -572,7 +579,11 @@ impl eframe::App for App {
   });
   if self.show_about{egui::Window::new("WARP-Tunnel diagnostics").open(&mut self.show_about).resizable(true).show(ctx,|ui|{ui.label("Aether tunnel engine · Wintun · tun2socks");ui.hyperlink_to("Project source","https://github.com/ad2004teaster-cmyk/WARP-Tunnel");if ui.button("Copy diagnostics").clicked(){ctx.copy_text(self.logs.join("\n"));}egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{for l in &self.logs{ui.monospace(l);}});});}
  }
- fn on_exit(&mut self,_gl:Option<&eframe::glow::Context>){self.stop();}
+ fn on_exit(&mut self,_gl:Option<&eframe::glow::Context>){
+  self.stop();
+  // Best-effort removal of unpacked engine payloads after route rollback.
+  let _ = fs::remove_dir_all(&self.runtime_dir);
+ }
 }
 
 fn main() -> eframe::Result<()> {
