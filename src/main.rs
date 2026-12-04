@@ -88,6 +88,11 @@ impl App {
         let root = std::env::temp_dir().join("WARP-Tunnel-runtime");
         let mut runtime_error = fs::create_dir_all(&root)
             .err().map(|e| format!("Cannot prepare temporary runtime directory: {e}"));
+        let config_path = root.join("aether.toml");
+        let settings: Settings = Settings::default();
+        let engine_marker = root.join("engine-active.marker");
+        let proxy_backup = root.join("proxy-backup.json");
+        let tun_marker = root.join("tun-active.marker");
         if runtime_error.is_none() {
             for (name, payload) in [
                 ("aether.exe", include_bytes!("../dist/aether.exe").as_slice()),
@@ -100,25 +105,17 @@ impl App {
                 }
             }
         }
-        let config_path = root.join("aether.toml");
-        let settings: Settings = Settings::default();
-        // WARP+Tunnel is a device-wide IPv4 TUN client; ignore legacy proxy settings.
-        settings.route_mode = "tun".into();
-        settings.ip_version = "4".into();
-        let engine_marker = root.join("engine-active.marker");
-        let proxy_backup = root.join("proxy-backup.json");
-        let tun_marker = root.join("tun-active.marker");
-
+        // Recover an interrupted session before replacing any executable payloads.
         #[cfg(windows)]
         {
             if engine_marker.exists() {
                 if let Err(e) = platform::recover_engine_process(&engine_marker) {
-                    eprintln!("Startup engine recovery warning: {e}");
+                    runtime_error = Some(format!("Startup engine recovery warning: {e}"));
                 }
             }
             if tun_marker.exists() {
                 if let Err(e) = platform::recover_tun_routes(&tun_marker) {
-                    eprintln!("Startup TUN recovery warning: {e}");
+                    runtime_error = Some(format!("Startup TUN recovery warning: {e}"));
                 }
             }
         }
@@ -565,7 +562,7 @@ impl eframe::App for App {
    });
    ui.add_space(15.0);
    card(panel).show(ui,|ui|{
-    ui.horizontal(|ui|{ui.vertical(|ui|{ui.label(egui::RichText::new("TUNNEL CONFIGURATION").size(10.0).color(accent).strong());ui.label(egui::RichText::new("Optimized defaults for everyday use").size(11.0).color(muted));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.button("Save settings").clicked(){self.save();}});});
+    ui.horizontal(|ui|{ui.vertical(|ui|{ui.label(egui::RichText::new("TUNNEL CONFIGURATION").size(10.0).color(accent).strong());ui.label(egui::RichText::new("Session-only settings · cleared when the app closes").size(11.0).color(muted));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.button("Apply settings").clicked(){self.save();}});});
     egui::CollapsingHeader::new("Advanced engine options").default_open(false).show(ui,|ui|{
      ui.columns(3,|c|{
       c[0].label("Protocol");egui::ComboBox::from_id_salt("protocol").selected_text(&self.settings.protocol).show_ui(&mut c[0],|ui|{for(v,l)in[("masque","MASQUE"),("wg","WireGuard"),("gool","Gool"),("mim","MIM")]{ui.selectable_value(&mut self.settings.protocol,v.into(),l);}});
@@ -582,7 +579,9 @@ impl eframe::App for App {
  fn on_exit(&mut self,_gl:Option<&eframe::glow::Context>){
   self.stop();
   // Best-effort removal of unpacked engine payloads after route rollback.
-  let _ = fs::remove_dir_all(&self.runtime_dir);
+  if !self.engine_marker.exists() && !self.tun_marker.exists() {
+   let _ = fs::remove_dir_all(&self.runtime_dir);
+  }
  }
 }
 
