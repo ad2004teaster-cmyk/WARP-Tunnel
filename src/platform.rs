@@ -242,10 +242,10 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
             add_managed_route(&mut journal, marker, peer, "255.255.255.255", &physical.gateway.to_string(), physical.if_index)?;
         }
 
-        // The Wintun address is the next hop for the default IPv4 route.
-        // More-specific Cloudflare peer routes above keep Aether's outer tunnel
-        // on the physical adapter and prevent a routing loop.
-        add_managed_route(&mut journal, marker, "0.0.0.0", "0.0.0.0", TUN_GATEWAY, tun_index)?;
+        // Two /1 routes cover IPv4 more specifically than the physical /0 route.
+        // LAN routes and the Cloudflare peer exceptions above remain more specific.
+        add_managed_route(&mut journal, marker, "0.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
+        add_managed_route(&mut journal, marker, "128.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
 
         run_checked("netsh", &[
             "interface", "ipv4", "set", "dnsservers",
