@@ -313,6 +313,10 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
         match Command::new("route")
             .args(["delete", &route.network, "mask", &route.mask, &route.gateway, "if", &route.if_index.to_string()])
             .stdout(Stdio::null()).stderr(Stdio::null()).status() {
+            Ok(status) if status.success() => {},
+            Ok(_) if route_still_exists(route) => {
+                errors.push(format!("Could not remove managed route {} mask {} via {}", route.network, route.mask, route.gateway));
+            }
             Ok(_) => {},
             Err(e) => errors.push(e.to_string()),
         }
@@ -327,6 +331,17 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
         &format!("name={TUN_NAME}"), "source=dhcp",
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+fn route_still_exists(route: &RouteEntry) -> bool {
+    let prefix = route.mask.parse::<Ipv4Addr>()
+        .map(|mask| mask.octets().iter().map(|octet| octet.count_ones()).sum::<u32>())
+        .unwrap_or(0);
+    let script = format!(
+        "$r = Get-NetRoute -DestinationPrefix '{}/{}' -InterfaceIndex {} -NextHop '{}' -ErrorAction SilentlyContinue; if ($r) {{ exit 1 }}",
+        route.network, prefix, route.if_index, route.gateway
+    );
+    powershell(&script).is_err()
 }
 
 fn stop_orphan_tun(journal: &TunMarker) -> Result<(), String> {
