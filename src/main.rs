@@ -12,6 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 use eframe::egui;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 #[cfg(windows)]
 mod platform;
@@ -186,6 +190,8 @@ impl App {
 
             let core_protocol = if self.settings.protocol == "mim" { "masque" } else { self.settings.protocol.as_str() };
             let mut cmd = Command::new(&engine);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
             cmd.current_dir(&root)
                 .env("AETHER_PROTOCOL", core_protocol)
                 .env("AETHER_SOCKS", self.settings.socks_address.as_str())
@@ -481,97 +487,90 @@ impl eframe::App for App {
  fn update(&mut self, ctx:&egui::Context, _frame:&mut eframe::Frame) {
   self.poll();
   if self.auto_connect { self.auto_connect=false; self.start(); }
-  let mut v=egui::Visuals::light();
-  v.panel_fill=egui::Color32::from_rgb(247,247,245); v.window_fill=egui::Color32::WHITE;
-  v.extreme_bg_color=egui::Color32::from_rgb(250,250,249);
-  v.widgets.inactive.bg_fill=egui::Color32::from_rgb(244,243,240);
-  v.widgets.hovered.bg_fill=egui::Color32::from_rgb(235,232,226);
-  v.widgets.active.bg_fill=egui::Color32::from_rgb(190,73,12);
-  ctx.set_visuals(v); ctx.request_repaint_after(Duration::from_millis(300));
-  let accent=egui::Color32::from_rgb(190,73,12);
-  let muted=egui::Color32::from_rgb(125,125,125);
-  let card=egui::Frame::new().fill(egui::Color32::WHITE)
-   .stroke(egui::Stroke::new(1.0,egui::Color32::from_rgb(231,229,225)))
-   .corner_radius(egui::CornerRadius::same(18)).inner_margin(egui::Margin::same(18));
-  egui::TopBottomPanel::top("header").exact_height(52.0).show(ctx,|ui|{
-   ui.horizontal_centered(|ui|{
-    ui.label(egui::RichText::new("◉  WARP-Tunnel").size(18.0).strong().color(accent));
+  ctx.request_repaint_after(Duration::from_millis(250));
+  let mut v=egui::Visuals::dark();
+  v.panel_fill=egui::Color32::from_rgb(12,18,29);
+  v.window_fill=egui::Color32::from_rgb(20,29,44);
+  v.extreme_bg_color=egui::Color32::from_rgb(8,13,22);
+  v.widgets.inactive.bg_fill=egui::Color32::from_rgb(29,42,59);
+  v.widgets.hovered.bg_fill=egui::Color32::from_rgb(43,62,82);
+  v.widgets.active.bg_fill=egui::Color32::from_rgb(12,145,146);
+  v.override_text_color=Some(egui::Color32::from_rgb(232,240,248));
+  ctx.set_visuals(v);
+  let bg=egui::Color32::from_rgb(12,18,29);
+  let panel=egui::Color32::from_rgb(20,29,44);
+  let inner=egui::Color32::from_rgb(26,39,57);
+  let accent=egui::Color32::from_rgb(46,218,195);
+  let muted=egui::Color32::from_rgb(139,158,180);
+  let green=egui::Color32::from_rgb(78,220,160);
+  let amber=egui::Color32::from_rgb(248,190,91);
+  let card=|fill|egui::Frame::new().fill(fill).stroke(egui::Stroke::new(1.0,egui::Color32::from_rgb(40,57,77))).corner_radius(egui::CornerRadius::same(20)).inner_margin(egui::Margin::same(20));
+  egui::TopBottomPanel::top("topbar").exact_height(72.0).show(ctx,|ui|{
+   ui.add_space(7.0);ui.horizontal(|ui|{
+    ui.add_space(12.0);ui.label(egui::RichText::new("◈").size(30.0).color(accent).strong());
+    ui.vertical(|ui|{ui.label(egui::RichText::new("WARP").size(20.0).strong());ui.label(egui::RichText::new("T U N N E L").size(9.0).color(muted).strong());});
+    ui.separator();ui.label(egui::RichText::new("SECURE NETWORK").size(10.0).color(muted).strong());
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-     if ui.small_button("About / Diagnostics").clicked(){self.show_about=true;}
-     let (c,s)=match self.state {State::Disconnected=>(muted,"DISCONNECTED"),State::Connecting=>(egui::Color32::from_rgb(190,130,20),"CONNECTING"),State::Connected=>(egui::Color32::from_rgb(28,145,91),"CONNECTED"),State::Disconnecting=>(muted,"STOPPING")};
-     ui.colored_label(c,egui::RichText::new(s).strong().size(10.0));
+     if ui.small_button("Diagnostics").clicked(){self.show_about=true;}
+     let (c,s)=match self.state{State::Disconnected=>(muted,"OFFLINE"),State::Connecting=>(amber,"CONNECTING"),State::Connected=>(green,"PROTECTED"),State::Disconnecting=>(amber,"STOPPING")};
+     ui.colored_label(c,egui::RichText::new(format!("●  {s}")).strong().size(11.0));ui.add_space(12.0);
     });
    });
   });
-  egui::SidePanel::left("nav").resizable(false).exact_width(76.0).show(ctx,|ui|{
-   ui.add_space(24.0);
-   for (g,l) in [("⌂","Home"),("▤","Profiles"),("⌁","Tunnel"),("⚙","Settings")] {
-    egui::Frame::new().fill(if l=="Home"{egui::Color32::from_rgb(255,238,226)}else{egui::Color32::TRANSPARENT})
-     .corner_radius(10).inner_margin(egui::Margin::symmetric(8,10)).show(ui,|ui|{
-      ui.vertical_centered(|ui|{ui.label(egui::RichText::new(g).size(22.0).color(if l=="Home"{accent}else{muted}));ui.label(egui::RichText::new(l).size(10.0).color(muted));});
-     }); ui.add_space(10.0);
-   }
-  });
-  egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::from_rgb(247,247,245)).inner_margin(20)).show(ctx,|ui|{
-   if let Some(e)=self.error.clone(){egui::Frame::new().fill(egui::Color32::from_rgb(255,239,235)).corner_radius(9).inner_margin(8).show(ui,|ui|{ui.colored_label(egui::Color32::from_rgb(165,45,30),e);});ui.add_space(8.0);}
-   ui.horizontal(|ui|{ui.heading("Home");ui.label(egui::RichText::new("/  WARP+Tunnel").color(muted));});
-   ui.add_space(12.0);
+  egui::CentralPanel::default().frame(egui::Frame::new().fill(bg).inner_margin(egui::Margin::same(24))).show(ctx,|ui|{
+   ui.horizontal(|ui|{
+    ui.vertical(|ui|{ui.label(egui::RichText::new("YOUR PRIVATE NETWORK").size(10.0).color(accent).strong());ui.heading(egui::RichText::new("Connection overview").size(25.0));ui.label(egui::RichText::new("One tap. Your entire IPv4 connection through WARP.").size(12.0).color(muted));});
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(egui::RichText::new("●  IPV4 ONLY").size(10.0).color(accent).strong());});
+   });
+   ui.add_space(20.0);
+   if let Some(e)=self.error.clone(){egui::Frame::new().fill(egui::Color32::from_rgb(58,32,40)).stroke(egui::Stroke::new(1.0,egui::Color32::from_rgb(117,58,69))).corner_radius(12).inner_margin(12).show(ui,|ui|{ui.colored_label(egui::Color32::from_rgb(255,190,196),e);});ui.add_space(12.0);}
    ui.columns(2,|c|{
-    card.show(&mut c[0],|ui|{
-     ui.set_min_height(310.0);
-     ui.horizontal(|ui|{ui.label(egui::RichText::new("◉  Default profile").color(muted));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.colored_label(accent,"WARP+");});});
-     ui.add_space(8.0);
-     ui.horizontal(|ui|{
-      ui.vertical_centered(|ui|{
-       let (r,_)=ui.allocate_exact_size(egui::vec2(205.0,205.0),egui::Sense::hover());let p=ui.painter();let center=r.center();
-       p.circle_stroke(center,91.0,egui::Stroke::new(1.5,egui::Color32::from_rgb(224,222,217)));
-       for i in 0..48{let a=i as f32*std::f32::consts::TAU/48.0;let x=center+egui::vec2(a.cos(),a.sin())*98.0;let y=center+egui::vec2(a.cos(),a.sin())*if i%4==0{105.0}else{101.0};p.line_segment([x,y],egui::Stroke::new(1.0,egui::Color32::from_rgb(211,208,202)));}
-       p.circle_filled(center,57.0,accent);p.text(center+egui::vec2(0.0,-9.0),egui::Align2::CENTER_CENTER,"⏻",egui::FontId::proportional(29.0),egui::Color32::WHITE);
-       p.text(center+egui::vec2(0.0,18.0),egui::Align2::CENTER_CENTER,if self.state==State::Connected{"Disconnect"}else{"Connect"},egui::FontId::proportional(14.0),egui::Color32::WHITE);
-       if ui.interact(r,ui.id().with("connect"),egui::Sense::click()).clicked(){if self.state==State::Disconnected{self.start()}else if self.state==State::Connected{self.stop()}}
-       let (sc,st)=match self.state{State::Disconnected=>(muted,"Disconnected"),State::Connecting=>(egui::Color32::from_rgb(190,130,20),"Connecting"),State::Connected=>(egui::Color32::from_rgb(28,145,91),"Connected"),State::Disconnecting=>(muted,"Disconnecting")};
-       ui.colored_label(sc,egui::RichText::new(st).size(19.0).strong());ui.label(egui::RichText::new("Waiting to connect").size(11.0).color(muted));
-      });
-      ui.vertical(|ui|{
-       ui.add_space(22.0);ui.label(egui::RichText::new("Protocol").size(11.0).color(muted));ui.label(egui::RichText::new(self.settings.protocol.to_uppercase()).strong());
-       ui.add_space(12.0);ui.label(egui::RichText::new("IP version").size(11.0).color(muted));ui.label("IPv4 · Full-device TUN");
-       ui.add_space(12.0);ui.label(egui::RichText::new("Duration").size(11.0).color(muted));let n=self.connect_started.map(|t|t.elapsed().as_secs()).unwrap_or(0);ui.label(format!("{:02}:{:02}:{:02}",n/3600,(n/60)%60,n%60));
-       ui.add_space(16.0);ui.label(egui::RichText::new("Selected profile").size(11.0).color(muted));ui.label(egui::RichText::new("WARP+Tunnel").strong());
-      });
-     });
-     ui.separator();
-     egui::CollapsingHeader::new("Connection details · Advanced").default_open(false).show(ui,|ui|{
-      ui.label("Gateway / peer");ui.monospace(self.active_peer.as_deref().unwrap_or("Not selected"));
-      ui.label("Routing: full-device IPv4 TUN");
+    card(panel).show(&mut c[0],|ui|{
+     ui.set_min_height(330.0);
+     ui.horizontal(|ui|{ui.label(egui::RichText::new("WARP+ TUNNEL").size(11.0).color(accent).strong());ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(egui::RichText::new("DEFAULT PROFILE").size(9.0).color(muted).strong());});});
+     ui.add_space(15.0);
+     ui.vertical_centered(|ui|{
+      let (r,response)=ui.allocate_exact_size(egui::vec2(220.0,220.0),egui::Sense::click());
+      let p=ui.painter();let center=r.center();
+      let connected=self.state==State::Connected;let connecting=self.state==State::Connecting;
+      let ring=if connected{green}else if connecting{amber}else{egui::Color32::from_rgb(50,78,94)};
+      p.circle_stroke(center,88.0,egui::Stroke::new(2.0,ring));p.circle_stroke(center,99.0,egui::Stroke::new(1.0,egui::Color32::from_rgb(36,52,72)));
+      for i in 0..60{let a=i as f32*std::f32::consts::TAU/60.0;let x=center+egui::vec2(a.cos(),a.sin())*103.0;let y=center+egui::vec2(a.cos(),a.sin())*if i%5==0{111.0}else{106.0};p.line_segment([x,y],egui::Stroke::new(1.0,egui::Color32::from_rgb(66,88,108)));}
+      p.circle_filled(center,69.0,if connected{egui::Color32::from_rgb(23,119,106)}else{egui::Color32::from_rgb(12,139,147)});
+      p.circle_stroke(center,69.0,egui::Stroke::new(1.0,accent));
+      p.text(center+egui::vec2(0.0,-12.0),egui::Align2::CENTER_CENTER,"⏻",egui::FontId::proportional(38.0),egui::Color32::WHITE);
+      let action=match self.state{State::Connected=>"DISCONNECT",State::Connecting=>"CONNECTING",State::Disconnecting=>"STOPPING",State::Disconnected=>"CONNECT"};
+      p.text(center+egui::vec2(0.0,28.0),egui::Align2::CENTER_CENTER,action,egui::FontId::proportional(11.0),egui::Color32::WHITE);
+      if response.clicked(){match self.state{State::Disconnected=>self.start(),State::Connected=>self.stop(),_=>{}}}
+      ui.add_space(7.0);
+      let (sc,st,sub)=match self.state{State::Disconnected=>(muted,"Not connected","Your connection is not protected"),State::Connecting=>(amber,"Establishing tunnel","Validating the WARP connection"),State::Connected=>(green,"Tunnel is active","Device IPv4 traffic is routed through WARP"),State::Disconnecting=>(amber,"Disconnecting","Restoring your network routes")};
+      ui.colored_label(sc,egui::RichText::new(st).size(19.0).strong());ui.label(egui::RichText::new(sub).size(10.0).color(muted));
      });
     });
-    card.show(&mut c[1],|ui|{
-     ui.set_min_height(310.0);ui.heading("Connection options");ui.add_space(12.0);
-     ui.horizontal(|ui|{ui.label(egui::RichText::new("▣").size(20.0).color(accent));ui.vertical(|ui|{ui.label(egui::RichText::new("WARP+Tunnel").strong());ui.label(egui::RichText::new("Full-device IPv4 traffic through the encrypted tunnel").size(11.0).color(muted));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.colored_label(egui::Color32::from_rgb(28,145,91),"DEFAULT MODE");});});
-     ui.separator();
-     ui.label(egui::RichText::new("Tunnel engine").strong());
-     ui.horizontal(|ui|{ui.label("Engine");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.monospace("Aether");});});
-     ui.horizontal(|ui|{ui.label("Interface");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.monospace("Wintun · IPv4");});});
-     ui.horizontal(|ui|{ui.label("Coverage");ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.monospace("Device-wide");});});
+    card(panel).show(&mut c[1],|ui|{
+     ui.set_min_height(330.0);ui.label(egui::RichText::new("LIVE SESSION").size(10.0).color(accent).strong());ui.add_space(13.0);
+     let n=self.connect_started.map(|t|t.elapsed().as_secs()).unwrap_or(0);let duration=format!("{:02}:{:02}:{:02}",n/3600,(n/60)%60,n%60);
+     for (label,value) in [("SESSION TIME",duration.as_str()),("NETWORK MODE","Full-device TUN"),("IP FAMILY","IPv4"),("TUNNEL ENGINE","Aether · MASQUE"),("VIRTUAL ADAPTER","Wintun")]{
+      egui::Frame::new().fill(inner).corner_radius(11).inner_margin(12).show(ui,|ui|{ui.horizontal(|ui|{ui.label(egui::RichText::new(label).size(9.0).color(muted).strong());ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(egui::RichText::new(value).size(12.0).strong());});});});ui.add_space(8.0);
+     }
+     ui.label(egui::RichText::new("GATEWAY").size(9.0).color(muted));ui.monospace(self.active_peer.as_deref().unwrap_or("Awaiting endpoint discovery"));
     });
    });
-   ui.add_space(12.0);
-   card.show(ui,|ui|{
-    ui.horizontal(|ui|{ui.heading(egui::RichText::new("Traffic").size(16.0));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.button("Save profile").clicked(){self.save();}if ui.button("Copy logs").clicked(){ctx.copy_text(self.logs.join("\n"));}});});
-    let (r,_)=ui.allocate_exact_size(egui::vec2(ui.available_width(),90.0),egui::Sense::hover());ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,"Traffic appears after connecting",egui::FontId::proportional(13.0),muted);
-    ui.separator();ui.horizontal(|ui|{ui.label(egui::RichText::new("Aether engine").size(11.0).color(muted));ui.separator();ui.label(egui::RichText::new(format!("Transport  {}",self.settings.transport.to_uppercase())).size(11.0).color(muted));});
-   });
-   ui.add_space(8.0);
-   egui::CollapsingHeader::new("Optional advanced settings").default_open(false).show(ui,|ui|{
-    ui.columns(3,|c|{
-     c[0].label("Protocol");egui::ComboBox::from_id_salt("protocol").selected_text(&self.settings.protocol).show_ui(&mut c[0],|ui|{for(v,l)in[("masque","MASQUE"),("wg","WireGuard"),("gool","Gool"),("mim","MIM")]{ui.selectable_value(&mut self.settings.protocol,v.into(),l);}});
-     c[1].label("Transport");egui::ComboBox::from_id_salt("transport").selected_text(&self.settings.transport).show_ui(&mut c[1],|ui|{ui.selectable_value(&mut self.settings.transport,"h2".into(),"HTTP/2");ui.selectable_value(&mut self.settings.transport,"h3".into(),"HTTP/3");});
-     c[2].label("Gateway scan");egui::ComboBox::from_id_salt("scan").selected_text(&self.settings.scan).show_ui(&mut c[2],|ui|{for x in["turbo","balanced","thorough","stealth","ironclad"]{ui.selectable_value(&mut self.settings.scan,x.into(),x);}});
+   ui.add_space(15.0);
+   card(panel).show(ui,|ui|{
+    ui.horizontal(|ui|{ui.vertical(|ui|{ui.label(egui::RichText::new("TUNNEL CONFIGURATION").size(10.0).color(accent).strong());ui.label(egui::RichText::new("Optimized defaults for everyday use").size(11.0).color(muted));});ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.button("Save settings").clicked(){self.save();}});});
+    egui::CollapsingHeader::new("Advanced engine options").default_open(false).show(ui,|ui|{
+     ui.columns(3,|c|{
+      c[0].label("Protocol");egui::ComboBox::from_id_salt("protocol").selected_text(&self.settings.protocol).show_ui(&mut c[0],|ui|{for(v,l)in[("masque","MASQUE"),("wg","WireGuard"),("gool","Gool"),("mim","MIM")]{ui.selectable_value(&mut self.settings.protocol,v.into(),l);}});
+      c[1].label("Transport");egui::ComboBox::from_id_salt("transport").selected_text(&self.settings.transport).show_ui(&mut c[1],|ui|{ui.selectable_value(&mut self.settings.transport,"h2".into(),"HTTP/2");ui.selectable_value(&mut self.settings.transport,"h3".into(),"HTTP/3");});
+      c[2].label("Endpoint scan");egui::ComboBox::from_id_salt("scan").selected_text(&self.settings.scan).show_ui(&mut c[2],|ui|{for x in["turbo","balanced","thorough","stealth","ironclad"]{ui.selectable_value(&mut self.settings.scan,x.into(),x);}});
+     });
+     ui.horizontal(|ui|{ui.checkbox(&mut self.settings.fragment,"Packet fragmentation");ui.checkbox(&mut self.settings.quick_reconnect,"Quick reconnect");ui.label(egui::RichText::new("IPv4 locked").color(accent));});
     });
-    ui.horizontal(|ui|{ui.checkbox(&mut self.settings.fragment,"TLS fragmentation");ui.checkbox(&mut self.settings.quick_reconnect,"Quick reconnect");ui.label("IP: IPv4 only");});
    });
+   ui.add_space(10.0);ui.horizontal(|ui|{ui.label(egui::RichText::new("WARP-TUNNEL  •  PRIVATE BY DESIGN").size(9.0).color(muted).strong());ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.small_button("View logs").clicked(){self.show_about=true;}});});
   });
-  if self.show_about{egui::Window::new("WARP-Tunnel · Diagnostics").open(&mut self.show_about).resizable(true).show(ctx,|ui|{ui.heading("WARP-Tunnel");ui.label("Cloudflare WARP client using Aether.");ui.hyperlink_to("Project source","https://github.com/ad2004teaster-cmyk/WARP-Tunnel");ui.separator();if ui.button("Copy diagnostics").clicked(){ctx.copy_text(self.logs.join("\n"));}egui::ScrollArea::vertical().max_height(300.0).show(ui,|ui|{for l in &self.logs{ui.monospace(l);}});});}
+  if self.show_about{egui::Window::new("WARP-Tunnel diagnostics").open(&mut self.show_about).resizable(true).show(ctx,|ui|{ui.label("Aether tunnel engine · Wintun · tun2socks");ui.hyperlink_to("Project source","https://github.com/ad2004teaster-cmyk/WARP-Tunnel");if ui.button("Copy diagnostics").clicked(){ctx.copy_text(self.logs.join("\n"));}egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{for l in &self.logs{ui.monospace(l);}});});}
  }
  fn on_exit(&mut self,_gl:Option<&eframe::glow::Context>){self.stop();}
 }
