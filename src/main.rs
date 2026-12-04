@@ -117,6 +117,10 @@ impl App {
     fn start(&mut self) {
         if self.state != State::Disconnected { return; }
         self.error = None;
+        if !is_loopback_socket(&self.settings.socks_address) || !is_loopback_socket(&self.settings.http_address) {
+            self.error = Some("Both local proxy listeners must use a valid 127.0.0.1 address and port. Do not expose the unauthenticated proxy to your LAN.".into());
+            return;
+        }
         self.save();
 
         #[cfg(not(windows))]
@@ -303,6 +307,10 @@ fn parse_peer_ip(line: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn is_loopback_socket(addr: &str) -> bool {
+    addr.parse::<std::net::SocketAddr>().map(|a| a.ip().is_loopback()).unwrap_or(false)
 }
 
 fn probe(addr: &str) -> bool {
