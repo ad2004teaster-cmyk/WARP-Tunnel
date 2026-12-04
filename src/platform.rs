@@ -170,6 +170,7 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
         physical_if_index: physical.if_index,
         tun_if_index: 0,
         peer_ip: clean_peer.clone(),
+        routes: Vec::new(),
         tun_pid: child.id(),
         tun_executable: executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf()).to_string_lossy().to_string(),
     };
@@ -196,16 +197,16 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
 
         // Keep Cloudflare's known Anycast ranges on the physical interface so
         // the outer MASQUE connection cannot be routed back into its own tunnel.
-        add_route("162.159.192.0", "255.255.192.0", &physical.gateway.to_string(), physical.if_index)?;
-        add_route("188.114.96.0", "255.255.240.0", &physical.gateway.to_string(), physical.if_index)?;
+        add_managed_route(&mut journal, marker, "162.159.192.0", "255.255.192.0", &physical.gateway.to_string(), physical.if_index)?;
+        add_managed_route(&mut journal, marker, "188.114.96.0", "255.255.240.0", &physical.gateway.to_string(), physical.if_index)?;
         if let Some(peer) = clean_peer.as_deref() {
-            add_route(peer, "255.255.255.255", &physical.gateway.to_string(), physical.if_index)?;
+            add_managed_route(&mut journal, marker, peer, "255.255.255.255", &physical.gateway.to_string(), physical.if_index)?;
         }
 
-        // Split default route: unlike replacing 0/0, this preserves more specific
-        // local routes while sending IPv4 Internet destinations through Wintun.
-        add_route("0.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
-        add_route("128.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
+        // Split default route: the physical default remains intact while IPv4
+        // Internet traffic is captured by the Wintun interface.
+        add_managed_route(&mut journal, marker, "0.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
+        add_managed_route(&mut journal, marker, "128.0.0.0", "128.0.0.0", TUN_GATEWAY, tun_index)?;
 
         run_checked("netsh", &[
             "interface", "ipv4", "set", "dnsservers",
@@ -231,12 +232,21 @@ pub fn stop_tun(child: &mut Option<Child>, marker: &Path) -> Result<(), String> 
     cleanup
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RouteEntry {
+    network: String,
+    mask: String,
+    gateway: String,
+    if_index: u32,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct TunMarker {
     physical_gateway: String,
     physical_if_index: u32,
     tun_if_index: u32,
     peer_ip: Option<String>,
+    routes: Vec<RouteEntry>,
     tun_pid: u32,
     tun_executable: String,
 }
@@ -262,15 +272,9 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
         .map_err(|e| format!("TUN recovery journal is invalid: {e}"))?;
     let mut errors = Vec::new();
 
-    for (network, mask, gateway, if_index) in [
-        ("0.0.0.0", "128.0.0.0", TUN_GATEWAY.to_string(), journal.tun_if_index),
-        ("128.0.0.0", "128.0.0.0", TUN_GATEWAY.to_string(), journal.tun_if_index),
-        ("0.0.0.0", "0.0.0.0", TUN_GATEWAY.to_string(), journal.tun_if_index),
-        ("162.159.192.0", "255.255.192.0", journal.physical_gateway.clone(), journal.physical_if_index),
-        ("188.114.96.0", "255.255.240.0", journal.physical_gateway.clone(), journal.physical_if_index),
-    ] {
+    for route in &journal.routes {
         match Command::new("route")
-            .args(["delete", network, "mask", mask, &gateway, "if", &if_index.to_string()])
+            .args(["delete", &route.network, "mask", &route.mask, &route.gateway, "if", &route.if_index.to_string()])
             .stdout(Stdio::null()).stderr(Stdio::null()).status() {
             Ok(_) => {},
             Err(e) => errors.push(e.to_string()),
@@ -285,14 +289,6 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
         "interface", "ipv4", "set", "address",
         &format!("name={TUN_NAME}"), "source=dhcp",
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    if let Some(peer) = journal.peer_ip.as_deref() {
-        match Command::new("route")
-            .args(["delete", peer, "mask", "255.255.255.255", &journal.physical_gateway, "if", &journal.physical_if_index.to_string()])
-            .stdout(Stdio::null()).stderr(Stdio::null()).status() {
-            Ok(_) => {},
-            Err(e) => errors.push(e.to_string()),
-        }
-    }
     let _ = (journal.physical_if_index, journal.tun_if_index);
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
@@ -306,10 +302,33 @@ fn stop_orphan_tun(journal: &TunMarker) {
     let _ = powershell(&script);
 }
 
-fn add_route(network: &str, mask: &str, gateway: &str, if_index: u32) -> Result<(), String> {
+fn add_managed_route(
+    journal: &mut TunMarker,
+    marker: &Path,
+    network: &str,
+    mask: &str,
+    gateway: &str,
+    if_index: u32,
+) -> Result<(), String> {
+    let entry = RouteEntry {
+        network: network.to_string(),
+        mask: mask.to_string(),
+        gateway: gateway.to_string(),
+        if_index,
+    };
     run_checked("route", &[
         "add", network, "mask", mask, gateway, "metric", "1", "if", &if_index.to_string(),
-    ])
+    ])?;
+    journal.routes.push(entry.clone());
+    let bytes = serde_json::to_vec(journal).map_err(|e| e.to_string())?;
+    if let Err(error) = fs::write(marker, bytes) {
+        let _ = Command::new("route")
+            .args(["delete", network, "mask", mask, gateway, "if", &if_index.to_string()])
+            .stdout(Stdio::null()).stderr(Stdio::null()).status();
+        journal.routes.pop();
+        return Err(format!("Could not update route recovery journal: {error}"));
+    }
+    Ok(())
 }
 
 fn run_checked(program: &str, args: &[&str]) -> Result<(), String> {
