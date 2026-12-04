@@ -130,11 +130,17 @@ pub fn restore_proxy(backup_path: &Path) -> Result<(), String> {
     let current_override: Option<String> = key.get_value("ProxyOverride").ok();
     let current_auto_config: Option<String> = key.get_value("AutoConfigURL").ok();
     let current_enabled: Option<u32> = key.get_value("ProxyEnable").ok();
-    if current_server.as_deref() != Some(snapshot.managed_proxy_server.as_str()) ||
-       current_override.as_deref() != Some(snapshot.managed_proxy_override.as_str()) ||
-       current_auto_config != snapshot.auto_config_url || current_enabled != Some(1) {
+    let server_is_ours_or_original =
+        current_server == Some(snapshot.managed_proxy_server.clone()) ||
+        current_server == snapshot.proxy_server;
+    let override_is_ours_or_original =
+        current_override == Some(snapshot.managed_proxy_override.clone()) ||
+        current_override == snapshot.proxy_override;
+    let enable_is_ours_or_original = current_enabled == Some(1) || current_enabled == snapshot.proxy_enable;
+    if !server_is_ours_or_original || !override_is_ours_or_original ||
+       current_auto_config != snapshot.auto_config_url || !enable_is_ours_or_original {
         fs::remove_file(backup_path).map_err(|e| format!("Proxy settings were changed outside WARP-Tunnel; backup cleanup failed: {e}"))?;
-        return Err("Windows proxy settings changed while WARP-Tunnel was connected. They were left untouched rather than overwritten.".into());
+        return Err("Windows proxy settings changed outside WARP-Tunnel. They were left untouched rather than overwritten.".into());
     }
 
     restore_u32(&key, "ProxyEnable", snapshot.proxy_enable)?;
