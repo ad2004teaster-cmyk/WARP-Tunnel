@@ -62,7 +62,7 @@ pub fn recover_engine_process(marker: &Path) -> Result<(), String> {
         "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {}' -ErrorAction SilentlyContinue; if ($p -and $p.ExecutablePath -eq '{}') {{ Stop-Process -Id {} -Force -ErrorAction SilentlyContinue }}",
         record.pid, escaped, record.pid
     );
-    let _ = powershell(&script);
+    powershell(&script)?;
     fs::remove_file(marker).map_err(|e| format!("Recovered engine process, but marker cleanup failed: {e}"))?;
     Ok(())
 }
@@ -188,11 +188,12 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
     }
 
     let physical = default_physical_route()?;
+    let proxy_uri = format!("socks5://{socks_address}");
     let mut child = Command::new(executable)
         .args([
             "--device", "wintun",
-            "--proxy", &format!("socks5://{socks_address}"),
-            "--interface", &physical.interface_name,
+            "--proxy", proxy_uri.as_str(),
+            "--interface", physical.interface_name.as_str(),
             "--loglevel", "warn",
         ])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
@@ -251,7 +252,7 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
     })();
 
     if let Err(error) = result {
-        let _ = cleanup_routes(marker);
+        if cleanup_routes(marker).is_ok() { let _ = fs::remove_file(marker); }
         kill_process_tree(&mut child);
         return Err(format!("True TUN setup failed and rollback was attempted: {error}"));
     }
