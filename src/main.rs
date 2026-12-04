@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::{Read, Write},
     net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -58,6 +59,9 @@ struct App {
     active_peer: Option<String>,
     active_settings: Option<Settings>,
     connect_started: Option<Instant>,
+    probe_pending: bool,
+    proxy_ready: bool,
+    next_probe_at: Option<Instant>,
     engine_marker: PathBuf,
     proxy_backup: PathBuf,
     tun_marker: PathBuf,
@@ -102,7 +106,7 @@ impl App {
 
         Self {
             settings, state: State::Disconnected, engine: None, tun: None,
-            tun_ready: false, active_peer: None, active_settings: None, connect_started: None, engine_marker, proxy_backup, tun_marker, config_path, tx, rx,
+            tun_ready: false, active_peer: None, active_settings: None, connect_started: None, probe_pending: false, proxy_ready: false, next_probe_at: None, engine_marker, proxy_backup, tun_marker, config_path, tx, rx,
             logs: vec![
                 "WARP-Tunnel — Cloudflare WARP / MASQUE client".into(),
                 "Engine: Aether · Transport: MASQUE over HTTP/2".into(),
@@ -221,6 +225,9 @@ impl App {
                     self.log(format!("HTTP proxy: {}", self.settings.http_address));
                     self.state = State::Connecting;
                     self.connect_started = Some(Instant::now());
+                    self.probe_pending = false;
+                    self.proxy_ready = false;
+                    self.next_probe_at = Some(Instant::now());
                     self.engine = Some(child);
                 }
                 Err(e) => {
@@ -257,6 +264,9 @@ impl App {
         }
         self.tun_ready = false;
         self.connect_started = None;
+        self.probe_pending = false;
+        self.proxy_ready = false;
+        self.next_probe_at = None;
         let _ = fs::remove_file(&self.engine_marker);
         self.state = State::Disconnected;
         self.log("Disconnected.");
@@ -264,6 +274,17 @@ impl App {
 
     fn poll(&mut self) {
         while let Ok(line) = self.rx.try_recv() {
+            if line == "[PROBE] READY" {
+                self.proxy_ready = true;
+                self.probe_pending = false;
+                self.log("[CHECK] A real CONNECT/SOCKS5 request through Aether succeeded.");
+                continue;
+            }
+            if line == "[PROBE] WAIT" {
+                self.probe_pending = false;
+                self.next_probe_at = Some(Instant::now() + Duration::from_secs(1));
+                continue;
+            }
             let active_protocol = self.active_settings.as_ref()
                 .map(|settings| settings.protocol.as_str())
                 .unwrap_or(self.settings.protocol.as_str());
@@ -313,12 +334,7 @@ impl App {
                 return;
             }
             let active = self.active_settings.clone().unwrap_or_else(|| self.settings.clone());
-            let endpoint = if active.route_mode == "system-proxy" {
-                &active.http_address
-            } else {
-                &active.socks_address
-            };
-            if probe(endpoint) {
+            if self.proxy_ready {
                 #[cfg(windows)]
                 {
                     let result = if active.route_mode == "system-proxy" {
@@ -357,6 +373,19 @@ impl App {
                         }
                     }
                 }
+            } else if !self.probe_pending && self.next_probe_at.map(|t| Instant::now() >= t).unwrap_or(true) {
+                let endpoint = if active.route_mode == "system-proxy" {
+                    active.http_address.clone()
+                } else {
+                    active.socks_address.clone()
+                };
+                let is_http = active.route_mode == "system-proxy";
+                let tx = self.tx.clone();
+                self.probe_pending = true;
+                thread::spawn(move || {
+                    let ready = if is_http { probe_http_proxy(&endpoint) } else { probe_socks5(&endpoint) };
+                    let _ = tx.send(if ready { "[PROBE] READY".into() } else { "[PROBE] WAIT".into() });
+                });
             }
         }
     }
@@ -389,11 +418,54 @@ fn is_loopback_socket(addr: &str) -> bool {
     addr.parse::<std::net::SocketAddr>().map(|a| a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).unwrap_or(false)
 }
 
-fn probe(addr: &str) -> bool {
-    TcpStream::connect_timeout(
-        &addr.parse().unwrap_or_else(|_| "127.0.0.1:1".parse().unwrap()),
-        Duration::from_millis(180),
-    ).is_ok()
+fn probe_http_proxy(addr: &str) -> bool {
+    let Ok(socket) = addr.parse::<std::net::SocketAddr>() else { return false; };
+    let Ok(mut stream) = TcpStream::connect_timeout(&socket, Duration::from_millis(500)) else { return false; };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let request = b"CONNECT www.cloudflare.com:443 HTTP/1.1\\r\\nHost: www.cloudflare.com:443\\r\\nProxy-Connection: Keep-Alive\\r\\n\\r\\n";
+    if stream.write_all(request).is_err() { return false; }
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 512];
+    while response.len() < 8192 {
+        let Ok(n) = stream.read(&mut chunk) else { return false; };
+        if n == 0 { return false; }
+        response.extend_from_slice(&chunk[..n]);
+        if response.windows(4).any(|w| w == b"\\r\\n\\r\\n") { break; }
+    }
+    let first_line = String::from_utf8_lossy(&response)
+        .lines().next().unwrap_or("").to_string();
+    first_line.starts_with("HTTP/1.1 200") || first_line.starts_with("HTTP/1.0 200")
+}
+
+fn probe_socks5(addr: &str) -> bool {
+    let Ok(socket) = addr.parse::<std::net::SocketAddr>() else { return false; };
+    let Ok(mut stream) = TcpStream::connect_timeout(&socket, Duration::from_millis(500)) else { return false; };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    if stream.write_all(&[0x05, 0x01, 0x00]).is_err() { return false; }
+    let mut greeting = [0u8; 2];
+    if stream.read_exact(&mut greeting).is_err() || greeting != [0x05, 0x00] { return false; }
+
+    let host = b"www.cloudflare.com";
+    let mut request = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+    request.extend_from_slice(host);
+    request.extend_from_slice(&443u16.to_be_bytes());
+    if stream.write_all(&request).is_err() { return false; }
+
+    let mut header = [0u8; 4];
+    if stream.read_exact(&mut header).is_err() || header[0] != 0x05 || header[1] != 0x00 { return false; }
+    match header[3] {
+        0x01 => { let mut rest = [0u8; 6]; stream.read_exact(&mut rest).is_ok() }
+        0x04 => { let mut rest = [0u8; 18]; stream.read_exact(&mut rest).is_ok() }
+        0x03 => {
+            let mut len = [0u8; 1];
+            if stream.read_exact(&mut len).is_err() { return false; }
+            let mut rest = vec![0u8; len[0] as usize + 2];
+            stream.read_exact(&mut rest).is_ok()
+        }
+        _ => false,
+    }
 }
 
 fn forward<R: std::io::Read>(reader: R, tx: Sender<String>, tag: &'static str) {
