@@ -9,34 +9,41 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: warp-tunnel-windows-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows-x64:
     runs-on: windows-latest
     steps:
-      - name: Download source archive
+      - name: Download the exact triggering commit
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $repo = $env:GITHUB_REPOSITORY
-          $ref = $env:GITHUB_REF_NAME
-          if ($env:GITHUB_REF.StartsWith("refs/tags/")) {
-            $url = "https://codeload.github.com/$repo/zip/refs/tags/$ref"
-          } else {
-            $url = "https://codeload.github.com/$repo/zip/refs/heads/$ref"
-          }
+          $commit = "${{ github.sha }}"
+          $url = "https://codeload.github.com/$env:GITHUB_REPOSITORY/zip/$commit"
           Invoke-WebRequest -Uri $url -OutFile source.zip
           Expand-Archive source.zip source -Force
           $sourceDir = Get-ChildItem source -Directory | Select-Object -First 1
-          if (-not $sourceDir) { throw "Source archive was empty" }
+          if (-not $sourceDir) { throw "Source archive was empty for commit $commit" }
           Get-ChildItem $sourceDir.FullName -Force | Copy-Item -Destination $PWD -Recurse -Force
+          "Building exact source commit: $commit" | Tee-Object -FilePath BUILD-COMMIT.txt
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - name: Verify formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check Windows release target
+        run: cargo check --release --target x86_64-pc-windows-msvc
 
       - name: Build desktop client
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
 
       - name: Download and stage tunnel engines
         shell: pwsh
@@ -76,6 +83,7 @@ jobs:
           Copy-Item target/x86_64-pc-windows-msvc/release/warp-tunnel.exe dist/WARP-Tunnel.exe
           Copy-Item README.md dist/README.md
           Copy-Item THIRD-PARTY-NOTICES.md dist/THIRD-PARTY-NOTICES.md
+          Copy-Item BUILD-COMMIT.txt dist/BUILD-COMMIT.txt
           New-Item -ItemType Directory -Force -Path dist/licenses | Out-Null
           Invoke-WebRequest "https://raw.githubusercontent.com/CluvexStudio/Aether/main/LICENSE" -OutFile dist/licenses/AETHER-LICENSE
           Invoke-WebRequest "https://git.zx2c4.com/wintun/plain/prebuilt-binaries-license.txt" -OutFile dist/licenses/WINTUN-PREBUILT-BINARIES-LICENSE
@@ -86,6 +94,8 @@ jobs:
           } | Set-Content dist/SHA256SUMS.txt
 
           Compress-Archive -Path dist/* -DestinationPath WARP-Tunnel-windows-x86_64.zip -Force
+          if (-not (Test-Path WARP-Tunnel-windows-x86_64.zip)) { throw "Release archive was not created" }
+          if ((Get-Item WARP-Tunnel-windows-x86_64.zip).Length -lt 1000000) { throw "Release archive is unexpectedly small" }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -93,6 +103,7 @@ jobs:
           name: WARP-Tunnel-windows-x86_64
           path: WARP-Tunnel-windows-x86_64.zip
           if-no-files-found: error
+          retention-days: 30
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
