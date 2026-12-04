@@ -6,7 +6,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use eframe::egui;
 
@@ -55,6 +55,7 @@ struct App {
     tun_ready: bool,
     active_peer: Option<String>,
     active_settings: Option<Settings>,
+    connect_started: Option<Instant>,
     proxy_backup: PathBuf,
     tun_marker: PathBuf,
     config_path: PathBuf,
@@ -92,7 +93,7 @@ impl App {
 
         Self {
             settings, state: State::Disconnected, engine: None, tun: None,
-            tun_ready: false, active_peer: None, active_settings: None, proxy_backup, tun_marker, config_path, tx, rx,
+            tun_ready: false, active_peer: None, active_settings: None, connect_started: None, proxy_backup, tun_marker, config_path, tx, rx,
             logs: vec![
                 "WARP-Tunnel — Cloudflare WARP / MASQUE client".into(),
                 "Engine: Aether · Transport: MASQUE over HTTP/2".into(),
@@ -194,6 +195,7 @@ impl App {
                     self.log(format!("SOCKS5: {}", self.settings.socks_address));
                     self.log(format!("HTTP proxy: {}", self.settings.http_address));
                     self.state = State::Connecting;
+                    self.connect_started = Some(Instant::now());
                     self.engine = Some(child);
                 }
                 Err(e) => {
@@ -229,6 +231,7 @@ impl App {
             }
         }
         self.tun_ready = false;
+        self.connect_started = None;
         self.state = State::Disconnected;
         self.log("Disconnected.");
     }
@@ -256,7 +259,30 @@ impl App {
             }
         }
 
+        if self.state == State::Connected {
+            let tun_exited = match self.tun.as_mut() {
+                Some(process) => match process.try_wait() {
+                    Ok(Some(status)) => Some(format!("tun2socks exited unexpectedly: {status}")),
+                    Ok(None) => None,
+                    Err(e) => Some(format!("Could not inspect tun2socks process: {e}")),
+                },
+                None => None,
+            };
+            if let Some(message) = tun_exited {
+                self.log(message);
+                self.error = Some("The TUN bridge stopped unexpectedly. Network routes are being restored.".into());
+                self.stop();
+                return;
+            }
+        }
+
         if self.state == State::Connecting {
+            if self.connect_started.map(|t| t.elapsed() > Duration::from_secs(120)).unwrap_or(false) {
+                self.error = Some("Connection timed out while waiting for Aether to expose a validated local proxy.".into());
+                self.log("[TIMEOUT] Aether proxy did not become ready within 120 seconds.");
+                self.stop();
+                return;
+            }
             let active = self.active_settings.clone().unwrap_or_else(|| self.settings.clone());
             let endpoint = if active.route_mode == "system-proxy" {
                 &active.http_address
