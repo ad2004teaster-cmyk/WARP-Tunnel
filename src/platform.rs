@@ -175,17 +175,18 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
 
     let result = (|| {
         let tun_index = wait_for_tun_adapter()?;
+        journal.tun_if_index = tun_index;
+        fs::write(marker, serde_json::to_vec(&journal).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("Could not update TUN recovery journal: {e}"))?;
+
         run_checked("netsh", &[
             "interface", "ipv4", "set", "address",
-            &format!("name={TUN_NAME}"), "static", TUN_ADDRESS, TUN_MASK, TUN_GATEWAY,
+            &format!("name={TUN_NAME}"), "source=static",
+            &format!("addr={TUN_ADDRESS}"), &format!("mask={TUN_MASK}"), "gateway=none",
         ])?;
         run_checked("netsh", &[
             "interface", "ipv4", "set", "interface", TUN_NAME, "metric=1", "mtu=1360",
         ])?;
-
-        journal.tun_if_index = tun_index;
-        fs::write(marker, serde_json::to_vec(&journal).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("Could not update TUN recovery journal: {e}"))?;
 
         // Keep Cloudflare's known Anycast ranges on the physical interface so
         // the outer MASQUE connection cannot be routed back into its own tunnel.
@@ -255,15 +256,15 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
         .map_err(|e| format!("TUN recovery journal is invalid: {e}"))?;
     let mut errors = Vec::new();
 
-    for (network, mask, gateway) in [
-        ("0.0.0.0", "128.0.0.0", TUN_GATEWAY.to_string()),
-        ("128.0.0.0", "128.0.0.0", TUN_GATEWAY.to_string()),
-        ("0.0.0.0", "0.0.0.0", TUN_GATEWAY.to_string()),
-        ("162.159.192.0", "255.255.192.0", journal.physical_gateway.clone()),
-        ("188.114.96.0", "255.255.240.0", journal.physical_gateway.clone()),
+    for (network, mask, gateway, if_index) in [
+        ("0.0.0.0", "128.0.0.0", TUN_GATEWAY.to_string(), journal.tun_if_index),
+        ("128.0.0.0", "128.0.0.0", TUN_GATEWAY.to_string(), journal.tun_if_index),
+        ("0.0.0.0", "0.0.0.0", TUN_GATEWAY.to_string(), journal.tun_if_index),
+        ("162.159.192.0", "255.255.192.0", journal.physical_gateway.clone(), journal.physical_if_index),
+        ("188.114.96.0", "255.255.240.0", journal.physical_gateway.clone(), journal.physical_if_index),
     ] {
         match Command::new("route")
-            .args(["delete", network, "mask", mask, &gateway])
+            .args(["delete", network, "mask", mask, &gateway, "if", &if_index.to_string()])
             .stdout(Stdio::null()).stderr(Stdio::null()).status() {
             Ok(_) => {},
             Err(e) => errors.push(e.to_string()),
@@ -280,7 +281,7 @@ fn cleanup_routes(marker: &Path) -> Result<(), String> {
     ]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     if let Some(peer) = journal.peer_ip.as_deref() {
         match Command::new("route")
-            .args(["delete", peer, "mask", "255.255.255.255", &journal.physical_gateway])
+            .args(["delete", peer, "mask", "255.255.255.255", &journal.physical_gateway, "if", &journal.physical_if_index.to_string()])
             .stdout(Stdio::null()).stderr(Stdio::null()).status() {
             Ok(_) => {},
             Err(e) => errors.push(e.to_string()),
