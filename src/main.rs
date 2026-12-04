@@ -81,7 +81,7 @@ impl App {
                 }
             }
             if tun_marker.exists() {
-                if let Err(e) = platform::recover_tun_routes() {
+                if let Err(e) = platform::recover_tun_routes(&tun_marker) {
                     eprintln!("Startup TUN recovery warning: {e}");
                 }
                 let _ = fs::remove_file(&tun_marker);
@@ -151,12 +151,19 @@ impl App {
                 .env("AETHER_NOIZE", self.settings.noize.as_str())
                 .env("AETHER_QUICK_RECONNECT", if self.settings.quick_reconnect { "1" } else { "0" })
                 .env("AETHER_MASQUE_HTTP2", if self.settings.transport == "h2" { "1" } else { "0" })
+                .arg("--http-proxy").arg(self.settings.http_address.as_str())
                 .stdout(Stdio::piped()).stderr(Stdio::piped());
 
             if self.settings.fragment && self.settings.protocol == "masque" && self.settings.transport == "h2" {
                 cmd.arg("--fragment");
             }
-            if self.settings.transport == "h2" && self.settings.protocol == "masque" {
+            match self.settings.protocol.as_str() {
+                "wg" => { cmd.arg("--wg"); }
+                "gool" => { cmd.arg("--gool"); }
+                "mim" => { cmd.arg("--mim"); }
+                _ => { cmd.arg("--masque"); }
+            }
+            if self.settings.transport == "h2" && self.settings.protocol != "wg" {
                 cmd.arg("--h2");
             }
             match cmd.spawn() {
