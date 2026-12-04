@@ -1,323 +1,410 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
-use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
+    time::Duration,
 };
+use eframe::egui;
+
+#[cfg(windows)]
+mod platform;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Settings {
-    engine_path: String,
     protocol: String,
+    transport: String,
     scan: String,
-    ip_mode: String,
+    ip_version: String,
     noize: String,
+    route_mode: String,
     socks_address: String,
-    http2: bool,
+    http_address: String,
+    fragment: bool,
     quick_reconnect: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            engine_path: String::new(),
             protocol: "masque".into(),
+            transport: "h2".into(),
             scan: "balanced".into(),
-            ip_mode: "v4".into(),
+            ip_version: "v4".into(),
             noize: "firewall".into(),
+            route_mode: "tun".into(),
             socks_address: "127.0.0.1:1819".into(),
-            http2: false,
+            http_address: "127.0.0.1:1820".into(),
+            fragment: true,
             quick_reconnect: true,
         }
     }
 }
 
-struct WarpTunnelApp {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State { Disconnected, Connecting, Connected, Disconnecting }
+
+struct App {
     settings: Settings,
-    child: Option<Child>,
+    state: State,
+    engine: Option<Child>,
+    tun: Option<Child>,
+    tun_ready: bool,
+    proxy_backup: PathBuf,
+    tun_marker: PathBuf,
+    config_path: PathBuf,
     tx: Sender<String>,
     rx: Receiver<String>,
     logs: Vec<String>,
     error: Option<String>,
-    config_path: PathBuf,
 }
 
-impl WarpTunnelApp {
+impl App {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let config_dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("WARP-Tunnel");
-        let _ = fs::create_dir_all(&config_dir);
-        let config_path = config_dir.join("settings.toml");
-        let settings = fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default();
-
-        Self {
-            settings, child: None, tx, rx,
-            logs: vec!["WARP-Tunnel is ready.".into(),
-                       "Select the Aether executable, then press Connect.".into()],
-            error: None, config_path,
-        }
-    }
-
-    fn save_settings(&mut self) {
-        match toml::to_string_pretty(&self.settings) {
-            Ok(contents) => {
-                if let Some(parent) = self.config_path.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if let Err(e) = fs::write(&self.config_path, contents) {
-                    self.error = Some(format!("Could not save settings: {e}"));
-                }
-            }
-            Err(e) => self.error = Some(format!("Could not serialize settings: {e}")),
-        }
-    }
-
-    fn is_running(&self) -> bool { self.child.is_some() }
-
-    fn start(&mut self) {
-        self.error = None;
-        if self.child.is_some() { return; }
-        let engine = PathBuf::from(self.settings.engine_path.trim());
-        if !engine.is_file() {
-            self.error = Some("Aether executable not found. Enter the full path to aether.exe.".into());
-            return;
-        }
-        if !self.settings.socks_address.starts_with("127.0.0.1:") {
-            self.error = Some("For safety, SOCKS5 must bind to 127.0.0.1.".into());
-            return;
-        }
-
-        self.save_settings();
-        let mut args = vec![
-            "--protocol".to_string(), self.settings.protocol.clone(),
-            "--scan".to_string(), self.settings.scan.clone(),
-            "--ip".to_string(), self.settings.ip_mode.clone(),
-            "--noize".to_string(), self.settings.noize.clone(),
-            "--bind".to_string(), self.settings.socks_address.clone(),
-        ];
-        if self.settings.http2 && self.settings.protocol != "wg" { args.push("--h2".into()); }
-        if self.settings.quick_reconnect { args.push("--quick-reconnect".into()); }
-        else { args.push("--no-quick-reconnect".into()); }
-
-        let data_dir = self.config_path.parent().unwrap_or(Path::new("."));
-        let mut command = Command::new(&engine);
-        command.args(&args)
-            .current_dir(engine.parent().unwrap_or(Path::new(".")))
-            .env("AETHER_CONFIG", data_dir.join("aether.toml"))
-            .env("AETHER_SOCKS", &self.settings.socks_address)
-            .stdout(Stdio::piped()).stderr(Stdio::piped());
+        let root = dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("WARP-Tunnel");
+        let _ = fs::create_dir_all(&root);
+        let config_path = root.join("settings.toml");
+        let settings = fs::read_to_string(&config_path).ok()
+            .and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+        let proxy_backup = root.join("proxy-backup.json");
+        let tun_marker = root.join("tun-active.marker");
 
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
+            if proxy_backup.exists() {
+                if let Err(e) = platform::restore_proxy(&proxy_backup) {
+                    eprintln!("Startup proxy recovery warning: {e}");
+                }
+            }
+            if tun_marker.exists() {
+                if let Err(e) = platform::recover_tun_routes() {
+                    eprintln!("Startup TUN recovery warning: {e}");
+                }
+                let _ = fs::remove_file(&tun_marker);
+            }
         }
 
-        match command.spawn() {
-            Ok(mut child) => {
-                if let Some(stdout) = child.stdout.take() {
-                    let tx = self.tx.clone();
-                    thread::spawn(move || forward_output(stdout, tx, "OUT"));
-                }
-                if let Some(stderr) = child.stderr.take() {
-                    let tx = self.tx.clone();
-                    thread::spawn(move || forward_output(stderr, tx, "ERR"));
-                }
-                self.logs.push(format!("Starting Aether: {}", args.join(" ")));
-                self.logs.push(format!("Local SOCKS5: {}", self.settings.socks_address));
-                self.child = Some(child);
+        Self {
+            settings, state: State::Disconnected, engine: None, tun: None,
+            tun_ready: false, proxy_backup, tun_marker, config_path, tx, rx,
+            logs: vec![
+                "WARP-Tunnel — Cloudflare WARP / MASQUE client".into(),
+                "Engine: Aether · Transport: MASQUE over HTTP/2".into(),
+                "Choose a routing mode and press Connect.".into(),
+            ],
+            error: None,
+        }
+    }
+
+    fn save(&mut self) {
+        match toml::to_string_pretty(&self.settings) {
+            Ok(data) => if let Err(e) = fs::write(&self.config_path, data) {
+                self.error = Some(format!("Settings could not be saved: {e}"));
+            },
+            Err(e) => self.error = Some(format!("Settings serialization failed: {e}")),
+        }
+    }
+
+    fn log(&mut self, line: impl Into<String>) {
+        self.logs.push(line.into());
+        if self.logs.len() > 1800 { self.logs.drain(0..300); }
+    }
+
+    fn start(&mut self) {
+        if self.state != State::Disconnected { return; }
+        self.error = None;
+        self.save();
+
+        #[cfg(not(windows))]
+        {
+            self.error = Some("WARP-Tunnel currently supports Windows 10/11 x64 only.".into());
+            return;
+        }
+
+        #[cfg(windows)]
+        {
+            if self.settings.route_mode == "tun" && !platform::is_admin() {
+                self.error = Some("True TUN requires Administrator privileges. Restart WARP-Tunnel as Administrator, or select System Proxy.".into());
+                return;
             }
-            Err(e) => self.error = Some(format!("Could not start Aether: {e}")),
+
+            let root = std::env::current_exe().ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let engine = root.join("aether.exe");
+            if !engine.is_file() {
+                self.error = Some(format!("Aether core is missing: {}. Use the bundled installer or place aether.exe beside WARP-Tunnel.exe.", engine.display()));
+                return;
+            }
+
+            let mut cmd = Command::new(&engine);
+            cmd.current_dir(&root)
+                .env("AETHER_PROTOCOL", self.settings.protocol.as_str())
+                .env("AETHER_SOCKS", self.settings.socks_address.as_str())
+                .env("AETHER_CONFIG", self.config_path.with_file_name("aether.toml"))
+                .env("AETHER_SCAN", self.settings.scan.as_str())
+                .env("AETHER_IP", self.settings.ip_version.as_str())
+                .env("AETHER_NOIZE", self.settings.noize.as_str())
+                .env("AETHER_QUICK_RECONNECT", if self.settings.quick_reconnect { "1" } else { "0" })
+                .env("AETHER_MASQUE_HTTP2", if self.settings.transport == "h2" { "1" } else { "0" })
+                .stdout(Stdio::piped()).stderr(Stdio::piped());
+
+            if self.settings.fragment && self.settings.protocol == "masque" && self.settings.transport == "h2" {
+                cmd.arg("--fragment");
+            }
+            if self.settings.transport == "h2" && self.settings.protocol == "masque" {
+                cmd.arg("--h2");
+            }
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    if let Some(out) = child.stdout.take() {
+                        let tx = self.tx.clone();
+                        thread::spawn(move || forward(out, tx, "CORE"));
+                    }
+                    if let Some(err) = child.stderr.take() {
+                        let tx = self.tx.clone();
+                        thread::spawn(move || forward(err, tx, "CORE-ERR"));
+                    }
+                    self.log(format!("Starting Aether: {} ({})", self.settings.protocol, self.settings.transport.to_uppercase()));
+                    self.log(format!("SOCKS5: {}", self.settings.socks_address));
+                    self.log(format!("HTTP proxy: {}", self.settings.http_address));
+                    self.state = State::Connecting;
+                    self.engine = Some(child);
+                }
+                Err(e) => self.error = Some(format!("Could not start Aether: {e}")),
+            }
         }
     }
 
     fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            match child.kill() {
-                Ok(()) => self.logs.push("Stop signal sent to Aether.".into()),
-                Err(e) => self.logs.push(format!("Could not stop Aether cleanly: {e}")),
+        if self.state == State::Disconnected { return; }
+        self.state = State::Disconnecting;
+        #[cfg(windows)]
+        {
+            if self.settings.route_mode == "system-proxy" {
+                if let Err(e) = platform::restore_proxy(&self.proxy_backup) {
+                    self.log(format!("[RESTORE-WARN] {e}"));
+                } else {
+                    self.log("[PROXY] Previous Windows proxy settings restored.");
+                }
             }
-            let _ = child.wait();
+            if self.tun_ready {
+                if let Err(e) = platform::stop_tun(&mut self.tun, &self.tun_marker) {
+                    self.log(format!("[TUN-RESTORE-WARN] {e}"));
+                } else {
+                    self.log("[TUN] Routes and virtual adapter configuration reverted.");
+                }
+            }
+            if let Some(mut child) = self.engine.take() {
+                platform::kill_process_tree(&mut child);
+            }
         }
+        self.tun_ready = false;
+        self.state = State::Disconnected;
+        self.log("Disconnected.");
     }
 
     fn poll(&mut self) {
-        while let Ok(line) = self.rx.try_recv() {
-            self.logs.push(line);
-            if self.logs.len() > 1500 { self.logs.drain(0..250); }
-        }
-        let exited = match self.child.as_mut() {
-            Some(child) => match child.try_wait() {
-                Ok(Some(status)) => Some(format!("Aether exited with status: {status}")),
+        while let Ok(line) = self.rx.try_recv() { self.log(line); }
+
+        let exited = match self.engine.as_mut() {
+            Some(p) => match p.try_wait() {
+                Ok(Some(status)) => Some(format!("Aether exited: {status}")),
                 Ok(None) => None,
-                Err(e) => Some(format!("Could not read Aether process status: {e}")),
+                Err(e) => Some(format!("Could not inspect Aether process: {e}")),
             },
             None => None,
         };
         if let Some(message) = exited {
-            self.child = None;
-            self.logs.push(message);
+            self.engine = None;
+            if self.state != State::Disconnecting {
+                self.log(message);
+                self.stop();
+                return;
+            }
+        }
+
+        if self.state == State::Connecting {
+            let endpoint = if self.settings.route_mode == "system-proxy" {
+                &self.settings.http_address
+            } else {
+                &self.settings.socks_address
+            };
+            if probe(endpoint) {
+                #[cfg(windows)]
+                {
+                    let result = if self.settings.route_mode == "system-proxy" {
+                        platform::enable_proxy(&self.settings.http_address, &self.proxy_backup)
+                    } else {
+                        let exe = std::env::current_exe().ok()
+                            .and_then(|p| p.parent().map(|d| d.join("tun2socks.exe")))
+                            .unwrap_or_else(|| PathBuf::from("tun2socks.exe"));
+                        platform::start_tun(&exe, &self.settings.socks_address, &self.tun_marker)
+                            .map(|child| { self.tun = Some(child); self.tun_ready = true; })
+                    };
+                    match result {
+                        Ok(()) => {
+                            self.state = State::Connected;
+                            self.log(if self.settings.route_mode == "tun" {
+                                "[TUN] IPv4 traffic routed through Wintun → Aether."
+                            } else {
+                                "[PROXY] Windows Internet Settings proxy enabled."
+                            });
+                        }
+                        Err(e) => {
+                            self.error = Some(e.clone());
+                            self.log(format!("[NETWORK-ERROR] {e}"));
+                            self.stop();
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
-fn forward_output<R: std::io::Read>(reader: R, tx: Sender<String>, prefix: &'static str) {
+fn probe(addr: &str) -> bool {
+    TcpStream::connect_timeout(
+        &addr.parse().unwrap_or_else(|_| "127.0.0.1:1".parse().unwrap()),
+        Duration::from_millis(180),
+    ).is_ok()
+}
+
+fn forward<R: std::io::Read>(reader: R, tx: Sender<String>, tag: &'static str) {
+    use std::io::{BufRead, BufReader};
     for line in BufReader::new(reader).lines() {
         match line {
-            Ok(line) => { let _ = tx.send(format!("[{prefix}] {line}")); }
+            Ok(line) => { let _ = tx.send(format!("[{tag}] {line}")); }
             Err(_) => break,
         }
     }
 }
 
-fn protocol_label(value: &str) -> &'static str {
-    match value {
-        "wg" => "WireGuard",
-        "gool" => "WireGuard over MASQUE",
-        "mim" => "MASQUE in MASQUE",
-        _ => "MASQUE (recommended)",
-    }
-}
-
-impl eframe::App for WarpTunnelApp {
+impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
-        ctx.request_repaint_after(std::time::Duration::from_millis(400));
+        ctx.request_repaint_after(Duration::from_millis(300));
 
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("WARP-Tunnel");
                 ui.separator();
-                if self.is_running() {
-                    ui.colored_label(egui::Color32::from_rgb(70, 190, 120), "ENGINE RUNNING");
-                } else {
-                    ui.colored_label(egui::Color32::GRAY, "DISCONNECTED");
-                }
+                let (color, text) = match self.state {
+                    State::Disconnected => (egui::Color32::GRAY, "DISCONNECTED"),
+                    State::Connecting => (egui::Color32::YELLOW, "CONNECTING"),
+                    State::Connected => (egui::Color32::from_rgb(0, 230, 118), "CONNECTED"),
+                    State::Disconnecting => (egui::Color32::YELLOW, "DISCONNECTING"),
+                };
+                ui.colored_label(color, text);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("Windows desktop client");
+                    ui.label("Cloudflare WARP · MASQUE");
                 });
             });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(6.0);
             if let Some(error) = self.error.clone() {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
                 ui.add_space(6.0);
             }
-
-            ui.columns(2, |columns| {
-                columns[0].group(|ui| {
-                    ui.heading("Connection");
-                    ui.add_space(5.0);
-                    ui.label("Aether executable");
-                    ui.add_enabled_ui(!self.is_running(), |ui| {
-                        ui.text_edit_singleline(&mut self.settings.engine_path);
-                    });
-                    ui.label("Example: C:\\WARP-Tunnel\\engine\\aether.exe");
+            ui.columns(2, |cols| {
+                cols[0].group(|ui| {
+                    ui.heading("Tunnel configuration");
                     ui.add_space(8.0);
-
                     ui.label("Protocol");
                     egui::ComboBox::from_id_salt("protocol")
-                        .selected_text(protocol_label(&self.settings.protocol))
+                        .selected_text(&self.settings.protocol)
                         .show_ui(ui, |ui| {
-                            for (value, label) in [
-                                ("masque", "MASQUE (recommended)"), ("wg", "WireGuard"),
-                                ("gool", "WireGuard over MASQUE"), ("mim", "MASQUE in MASQUE"),
-                            ] {
-                                ui.selectable_value(&mut self.settings.protocol, value.into(), label);
-                            }
+                            ui.selectable_value(&mut self.settings.protocol, "masque".into(), "Cloudflare WARP · MASQUE");
+                            ui.selectable_value(&mut self.settings.protocol, "wg".into(), "WireGuard");
+                            ui.selectable_value(&mut self.settings.protocol, "gool".into(), "WireGuard over MASQUE");
+                            ui.selectable_value(&mut self.settings.protocol, "mim".into(), "MASQUE-in-MASQUE");
                         });
-
-                    ui.label("Scan mode");
+                    ui.label("MASQUE carrier");
+                    egui::ComboBox::from_id_salt("transport")
+                        .selected_text(if self.settings.transport == "h2" { "HTTP/2 · TCP 443" } else { "HTTP/3 · QUIC" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.settings.transport, "h2".into(), "HTTP/2 · TCP 443");
+                            ui.selectable_value(&mut self.settings.transport, "h3".into(), "HTTP/3 · QUIC");
+                        });
+                    ui.label("Gateway scan");
                     egui::ComboBox::from_id_salt("scan")
                         .selected_text(&self.settings.scan)
                         .show_ui(ui, |ui| {
-                            for value in ["turbo", "balanced", "thorough", "verified", "ironclad"] {
-                                ui.selectable_value(&mut self.settings.scan, value.into(), value);
+                            for v in ["turbo", "balanced", "thorough", "stealth", "ironclad"] {
+                                ui.selectable_value(&mut self.settings.scan, v.into(), v);
                             }
                         });
-
                     ui.label("IP version");
                     egui::ComboBox::from_id_salt("ip")
-                        .selected_text(&self.settings.ip_mode)
+                        .selected_text(&self.settings.ip_version)
                         .show_ui(ui, |ui| {
-                            for (value, label) in [("v4", "IPv4"), ("v6", "IPv6"), ("both", "Dual stack")] {
-                                ui.selectable_value(&mut self.settings.ip_mode, value.into(), label);
+                            for (v, label) in [("v4", "IPv4"), ("v6", "IPv6"), ("both", "Dual stack")] {
+                                ui.selectable_value(&mut self.settings.ip_version, v.into(), label);
                             }
                         });
-
                     ui.label("Obfuscation profile");
                     egui::ComboBox::from_id_salt("noize")
                         .selected_text(&self.settings.noize)
                         .show_ui(ui, |ui| {
-                            for value in ["firewall", "balanced", "gfw", "aggressive", "light", "off"] {
-                                ui.selectable_value(&mut self.settings.noize, value.into(), value);
+                            for v in ["firewall", "gfw", "balanced", "aggressive", "light", "off"] {
+                                ui.selectable_value(&mut self.settings.noize, v.into(), v);
                             }
                         });
-
-                    ui.add_enabled_ui(self.settings.protocol != "wg", |ui| {
-                        ui.checkbox(&mut self.settings.http2, "Use HTTP/2 instead of HTTP/3");
-                    });
-                    ui.checkbox(&mut self.settings.quick_reconnect, "Reconnect to last working gateway");
+                    ui.checkbox(&mut self.settings.fragment, "Fragment TLS ClientHello (H2)");
+                    ui.checkbox(&mut self.settings.quick_reconnect, "Quick reconnect to last working edge");
                 });
-
-                columns[1].group(|ui| {
-                    ui.heading("Local proxy");
-                    ui.label("SOCKS5 address");
-                    ui.add_enabled_ui(!self.is_running(), |ui| {
-                        ui.text_edit_singleline(&mut self.settings.socks_address);
-                    });
-                    ui.label("Keep this bound to 127.0.0.1; it has no authentication.");
-                    ui.add_space(12.0);
-
+                cols[1].group(|ui| {
+                    ui.heading("Routing mode");
+                    ui.add_space(8.0);
+                    ui.radio_value(&mut self.settings.route_mode, "tun".into(), "True TUN · Wintun");
+                    ui.radio_value(&mut self.settings.route_mode, "system-proxy".into(), "Windows System Proxy");
+                    ui.add_space(8.0);
+                    ui.label("SOCKS5 endpoint (internal)");
+                    ui.text_edit_singleline(&mut self.settings.socks_address);
+                    ui.label("HTTP proxy (WinINET)");
+                    ui.text_edit_singleline(&mut self.settings.http_address);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let connect = egui::Button::new("Connect")
-                            .fill(egui::Color32::from_rgb(30, 125, 90));
-                        if ui.add_enabled(!self.is_running(), connect).clicked() { self.start(); }
-                        if ui.add_enabled(self.is_running(), egui::Button::new("Disconnect")).clicked() {
+                        if ui.add_enabled(self.state == State::Disconnected,
+                            egui::Button::new("Connect").fill(egui::Color32::from_rgb(0, 125, 85))).clicked() {
+                            self.start();
+                        }
+                        if ui.add_enabled(self.state != State::Disconnected, egui::Button::new("Disconnect")).clicked() {
                             self.stop();
                         }
                     });
-                    if ui.button("Copy SOCKS5 address").clicked() {
+                    if ui.button("Save settings").clicked() { self.save(); }
+                    if ui.button("Copy SOCKS5 URI").clicked() {
                         ctx.copy_text(format!("socks5h://{}", self.settings.socks_address));
                     }
-                    if ui.button("Save settings").clicked() { self.save_settings(); }
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
                     ui.separator();
-                    ui.label("Windows system proxy is not changed automatically.");
-                    ui.label("Configure individual apps to use the SOCKS5 address.");
+                    ui.label("True TUN requires Administrator rights.");
+                    ui.label("Current TUN implementation routes IPv4; IPv6 leak protection is not yet enabled.");
+                    ui.label("System Proxy affects Windows/WinINET-aware applications.");
                 });
             });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.heading("Engine logs");
+                ui.heading("Diagnostics");
+                if ui.button("Copy").clicked() { ctx.copy_text(self.logs.join("\n")); }
                 if ui.button("Clear").clicked() { self.logs.clear(); }
-                if ui.button("Copy logs").clicked() { ctx.copy_text(self.logs.join("\n")); }
             });
             egui::ScrollArea::vertical().stick_to_bottom(true).max_height(260.0)
-                .auto_shrink([false, false]).show(ui, |ui| {
-                    for line in &self.logs { ui.monospace(line); }
-                });
+                .show(ui, |ui| { for line in &self.logs { ui.monospace(line); } });
         });
 
-        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Aether is a separate engine. Install its official Windows build before connecting.");
+                ui.label("Aether engine · Wintun · tun2socks");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label("WARP-Tunnel 0.1.0");
+                    ui.label("WARP-Tunnel 0.2.0");
                 });
             });
         });
@@ -329,10 +416,10 @@ impl eframe::App for WarpTunnelApp {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1050.0, 760.0])
-            .with_min_inner_size([800.0, 600.0])
+            .with_inner_size([1040.0, 790.0])
+            .with_min_inner_size([840.0, 650.0])
             .with_title("WARP-Tunnel"),
         ..Default::default()
     };
-    eframe::run_native("WARP-Tunnel", options, Box::new(|_cc| Ok(Box::new(WarpTunnelApp::new()))))
+    eframe::run_native("WARP-Tunnel", options, Box::new(|_cc| Ok(Box::new(App::new()))))
 }
