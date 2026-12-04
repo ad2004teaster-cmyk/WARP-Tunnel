@@ -36,6 +36,37 @@ fn is_loopback_socket(value: &str) -> bool {
     value.parse::<std::net::SocketAddr>().map(|a| a.ip() == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap_or(false)
 }
 
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ProcessMarker {
+    pid: u32,
+    executable: String,
+}
+
+pub fn write_engine_marker(pid: u32, executable: &Path, marker: &Path) -> Result<(), String> {
+    let record = ProcessMarker {
+        pid,
+        executable: executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf()).to_string_lossy().to_string(),
+    };
+    let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+    fs::write(marker, bytes).map_err(|e| format!("Could not write engine recovery marker: {e}"))
+}
+
+pub fn recover_engine_process(marker: &Path) -> Result<(), String> {
+    if !marker.exists() { return Ok(()); }
+    let bytes = fs::read(marker).map_err(|e| format!("Cannot read engine recovery marker: {e}"))?;
+    let record: ProcessMarker = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Engine recovery marker is invalid: {e}"))?;
+    let escaped = record.executable.replace("'", "''");
+    let script = format!(
+        "$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {}' -ErrorAction SilentlyContinue; if ($p -and $p.ExecutablePath -eq '{}') {{ Stop-Process -Id {} -Force -ErrorAction SilentlyContinue }}",
+        record.pid, escaped, record.pid
+    );
+    let _ = powershell(&script);
+    fs::remove_file(marker).map_err(|e| format!("Recovered engine process, but marker cleanup failed: {e}"))?;
+    Ok(())
+}
+
 pub fn is_admin() -> bool {
     Command::new("net").arg("session")
         .stdout(Stdio::null()).stderr(Stdio::null())
