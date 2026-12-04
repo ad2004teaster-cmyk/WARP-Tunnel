@@ -139,6 +139,18 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn().map_err(|e| format!("Could not launch tun2socks: {e}"))?;
 
+    let clean_peer = peer_ip.and_then(|raw| raw.parse::<Ipv4Addr>().ok()).map(|ip| ip.to_string());
+    let mut journal = TunMarker {
+        physical_gateway: physical.gateway.to_string(),
+        physical_if_index: physical.if_index,
+        tun_if_index: 0,
+        peer_ip: clean_peer.clone(),
+        tun_pid: child.id(),
+        tun_executable: executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf()).to_string_lossy().to_string(),
+    };
+    fs::write(marker, serde_json::to_vec(&journal).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Could not write initial TUN recovery journal: {e}"))?;
+
     let result = (|| {
         let tun_index = wait_for_tun_adapter()?;
         run_checked("netsh", &[
@@ -149,17 +161,9 @@ pub fn start_tun(executable: &Path, socks_address: &str, marker: &Path, peer_ip:
             "interface", "ipv4", "set", "interface", TUN_NAME, "metric=1", "mtu=1360",
         ])?;
 
-        let clean_peer = peer_ip.and_then(|raw| raw.parse::<Ipv4Addr>().ok()).map(|ip| ip.to_string());
-        let journal = TunMarker {
-            physical_gateway: physical.gateway.to_string(),
-            physical_if_index: physical.if_index,
-            tun_if_index: tun_index,
-            peer_ip: clean_peer.clone(),
-            tun_pid: child.id(),
-            tun_executable: executable.canonicalize().unwrap_or_else(|_| executable.to_path_buf()).to_string_lossy().to_string(),
-        };
+        journal.tun_if_index = tun_index;
         fs::write(marker, serde_json::to_vec(&journal).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("Could not write TUN recovery journal: {e}"))?;
+            .map_err(|e| format!("Could not update TUN recovery journal: {e}"))?;
 
         // Keep Cloudflare's known Anycast ranges on the physical interface so
         // the outer MASQUE connection cannot be routed back into its own tunnel.
