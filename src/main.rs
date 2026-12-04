@@ -62,6 +62,7 @@ struct App {
     rx: Receiver<String>,
     logs: Vec<String>,
     error: Option<String>,
+    show_about: bool,
 }
 
 impl App {
@@ -98,6 +99,7 @@ impl App {
                 "Choose a routing mode and press Connect.".into(),
             ],
             error: None,
+            show_about: false,
         }
     }
 
@@ -351,6 +353,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.heading("WARP-Tunnel");
                 ui.separator();
+                if ui.button("About / License").clicked() { self.show_about = true; }
                 let (color, text) = match self.state {
                     State::Disconnected => (egui::Color32::GRAY, "DISCONNECTED"),
                     State::Connecting => (egui::Color32::YELLOW, "CONNECTING"),
@@ -462,6 +465,22 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().stick_to_bottom(true).max_height(260.0)
                 .show(ui, |ui| { for line in &self.logs { ui.monospace(line); } });
         });
+
+        if self.show_about {
+            egui::Window::new("About / License")
+                .open(&mut self.show_about)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.heading("WARP-Tunnel");
+                    ui.label("Windows client for Cloudflare WARP using the Aether tunnel engine.");
+                    ui.label("Copyright © 2026 WARP-Tunnel contributors.");
+                    ui.separator();
+                    ui.label("License: GNU Affero General Public License v3.0 only (AGPL-3.0-only).");
+                    ui.label("This program is distributed WITHOUT ANY WARRANTY.");
+                    ui.hyperlink_to("View WARP-Tunnel source", "https://github.com/ad2004teaster-cmyk/WARP-Tunnel");
+                    ui.label("Bundled third-party components and their licenses are listed in THIRD-PARTY-NOTICES.md.");
+                });
+        }
 
         egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| {
             ui.horizontal(|ui| {
